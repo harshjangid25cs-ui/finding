@@ -1,0 +1,37 @@
+{
+  "name": "finding-backend",
+  "version": "1.0.0",
+  "description": "Finding App Backend - Node.js Express TypeScript Prisma Supabase",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "postinstall": "prisma generate",
+    "prisma:generate": "prisma generate",
+    "prisma:push": "prisma db push",
+    "test:env": "tsx scripts/test-env-fail-fast.ts",
+    "test:ws": "tsx scripts/test-ws-security.ts",
+    "admins:list": "tsx scripts/list-admin-accounts.ts"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.4.1",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22.13.9",
+    "@types/nodemailer": "^8.0.1",
+    "@types/ws": "^8.5.14",
+    "bcryptjs": "^3.0.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^9.0.5",
+    "prisma": "^6.4.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "ws": "^8.18.1"
+  }
+}
