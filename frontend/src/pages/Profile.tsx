@@ -6,9 +6,12 @@ import {
 } from "lucide-react";
 import { useAppStore, useUser, useConfessions, useConnectionRequests, Confession } from "../store/AppContext";
 import { useNavigate } from "react-router-dom";
-import { apiFetch, confessionService } from "../services/apiClient";
+import { apiFetch, confessionService, authService } from "../services/apiClient";
 import { motion, AnimatePresence } from "motion/react";
 import { getRandomMemeCat } from "../utils/memeCats";
+import { toSafeHttpsUrl } from "../utils/url";
+import { formatRelativeIst, formatFullIst, useNowTick } from "../utils/time";
+import { useSmartPoll } from "../hooks/useSmartPoll";
 
 export function Profile() {
   const { dispatch } = useAppStore();
@@ -21,6 +24,7 @@ export function Profile() {
   const [myConfessions, setMyConfessions] = useState<Confession[]>([]);
   const [loadingPosts, setLoadingPosts] = useState(true);
   const [activeModal, setActiveModal] = useState<string | null>(null);
+  const nowMs = useNowTick(60_000);
 
   // Live refresh helper for Stories, Likes, and Matches
   const refreshProfileStats = () => {
@@ -49,10 +53,8 @@ export function Profile() {
             items.map((item: any) => ({
               id: item.id,
               author: item.author || user?.secretName || "Me",
-              time: new Date(item.createdAt).toLocaleDateString(undefined, {
-                month: "short",
-                day: "numeric",
-              }),
+              createdAt: item.createdAt,
+              time: item.createdAt || "",
               content: item.content,
               likes: item.likesCount ?? item.likes ?? 0,
               likedByMe: Boolean(item.likedByMe),
@@ -102,17 +104,8 @@ export function Profile() {
       .catch((err) => console.warn("Live interactions fetch notice:", err));
   };
 
-  // Initial fetch and auto-refresh on interval + focus
-  useEffect(() => {
-    refreshProfileStats();
-    const interval = setInterval(refreshProfileStats, 4000);
-    window.addEventListener("focus", refreshProfileStats);
-
-    return () => {
-      clearInterval(interval);
-      window.removeEventListener("focus", refreshProfileStats);
-    };
-  }, []);
+  // Initial fetch and smart refresh (60s ± 20% jitter, pauses when hidden)
+  useSmartPoll(() => refreshProfileStats(), 60_000);
 
   const totalLikesReceived = myConfessions.reduce((acc, c) => acc + (c.likes || 0), 0);
   const totalMatches = connectionRequests.filter(
@@ -130,7 +123,10 @@ export function Profile() {
             <div className="relative p-1 rounded-full bg-gradient-to-tr from-amber-500 via-rose-500 to-purple-600 flex-shrink-0 shadow-md">
               <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-surface bg-surface-container-high">
                 <img
-                  src={user?.avatarMemeGif || `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${user?.secretName || 'Student'}&backgroundColor=c0aede`}
+                  src={toSafeHttpsUrl(
+                    user?.avatarMemeGif,
+                    `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(user?.secretName || 'Student')}&backgroundColor=c0aede`
+                  )}
                   alt="Meme Cat Avatar"
                   className="w-full h-full object-cover"
                   onError={(e) => {
@@ -166,6 +162,15 @@ export function Profile() {
                   </h2>
                   <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-primary/10 text-primary border border-primary/20">
                     <Sparkles className="w-3 h-3" /> Anonymous
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                      user?.isVerifiedBadge
+                        ? "bg-emerald-100 text-emerald-800 border-emerald-200"
+                        : "bg-amber-100 text-amber-800 border-amber-200"
+                    }`}
+                  >
+                    <Shield className="w-3 h-3" /> {user?.isVerifiedBadge ? "Verified" : "Pending Verification"}
                   </span>
                 </div>
                 <p className="text-xs text-on-surface-variant font-medium mt-0.5">
@@ -354,7 +359,9 @@ export function Profile() {
                         </span>
                       )}
                     </div>
-                    <span className="text-[10px] text-outline">{item.time}</span>
+                    <span className="text-[10px] text-outline" title={formatFullIst(item.createdAt || item.time)}>
+                      {formatRelativeIst(item.createdAt || item.time, nowMs) || item.time}
+                    </span>
                   </div>
 
                   <p className="text-sm text-on-surface font-medium leading-relaxed bg-surface/50 p-4 rounded-xl border border-outline-variant/40">
@@ -397,7 +404,9 @@ export function Profile() {
                 >
                   <div className="flex justify-between items-start">
                     <span className="text-sm font-bold text-primary">@{item.author}</span>
-                    <span className="text-[10px] text-outline">{item.time}</span>
+                    <span className="text-[10px] text-outline" title={formatFullIst(item.createdAt || item.time)}>
+                      {formatRelativeIst(item.createdAt || item.time, nowMs) || item.time}
+                    </span>
                   </div>
                   <p className="text-sm text-on-surface font-medium leading-relaxed">
                     "{item.content}"
@@ -438,7 +447,23 @@ export function Profile() {
           </div>
 
           {/* Logout */}
-          <div className="pt-2">
+          <div className="pt-2 space-y-2.5">
+            <button
+              onClick={async () => {
+                try {
+                  await authService.logoutAll();
+                } catch {}
+                dispatch({ type: "LOGOUT" });
+                localStorage.removeItem("finding_app_state_v2");
+                localStorage.removeItem("accessToken");
+                localStorage.removeItem("token");
+                navigate("/login");
+              }}
+              className="w-full flex items-center justify-center gap-2.5 p-3 rounded-2xl bg-surface-container-high border border-outline-variant text-on-surface hover:bg-surface-container-highest active:scale-98 transition-all font-bold text-sm cursor-pointer"
+            >
+              <Shield className="w-4 h-4 text-primary" />
+              Log Out of All Devices
+            </button>
             <button
               onClick={() => {
                 dispatch({ type: "LOGOUT" });

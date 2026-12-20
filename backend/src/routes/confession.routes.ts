@@ -1,24 +1,173 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
-import { authenticateJwt, optionalJwt } from "../middleware/auth";
+import {
+  authenticateJwt,
+  requireVerified,
+  isVerifiedOrAdmin,
+  VERIFICATION_REQUIRED_PAYLOAD,
+} from "../middleware/auth";
 import { emitToUser, broadcastGlobal } from "../websocket/chatHub";
+import { publicAuthorSelect, userSearchSelect } from "../db/userSelects";
+import { sendServerError, logSafeError } from "../utils/errorHandler";
+import type { AuthenticatedUser } from "../middleware/auth";
+import { parseBody, createConfessionSchema, createCommentSchema } from "../validation/schemas";
+import {
+  authIpSafetyLimiter,
+  searchUserLimiter,
+  postConfessionUserLimiter,
+  commentUserLimiter,
+  likeUserLimiter,
+} from "../middleware/rateLimiters";
 
 export const confessionRouter = Router();
+
+const LIKE_NOTIF_WS_COOLDOWN_MS = 60_000;
+const LIKE_NOTIF_MAP_MAX = 5_000;
+const lastLikeNotifEmit = new Map<string, number>();
+
+export function shouldEmitLikeNotification(authorId: string, confessionId: string, now = Date.now()): boolean {
+  if (lastLikeNotifEmit.size > LIKE_NOTIF_MAP_MAX) {
+    for (const [k, ts] of lastLikeNotifEmit) {
+      if (now - ts >= LIKE_NOTIF_WS_COOLDOWN_MS) {
+        lastLikeNotifEmit.delete(k);
+      }
+    }
+    if (lastLikeNotifEmit.size > LIKE_NOTIF_MAP_MAX) {
+      const oldest = lastLikeNotifEmit.keys().next().value;
+      if (oldest) lastLikeNotifEmit.delete(oldest);
+    }
+  }
+  const key = `${authorId}:${confessionId}`;
+  const prev = lastLikeNotifEmit.get(key);
+  if (prev !== undefined && now - prev < LIKE_NOTIF_WS_COOLDOWN_MS) {
+    return false;
+  }
+  lastLikeNotifEmit.set(key, now);
+  return true;
+}
+
+export function resetLikeNotificationThrottleForTest() {
+  lastLikeNotifEmit.clear();
+}
+
+/**
+ * Checks whether an authenticated user is allowed to view/interact with a confession.
+ * - Admins/Super Admins can access any confession.
+ * - Public visible/approved confessions are accessible to all authenticated users.
+ * - Tagged confessions require verification and must match author, targetPerson, or an existing InteractionRequest.
+ */
+export async function canAccessConfession(
+  user: AuthenticatedUser,
+  confession: { id: string; type: string; authorId: string; targetPerson: string | null; status: string; isApproved: boolean }
+): Promise<{ ok: true } | { ok: false; status: number; payload: Record<string, string> }> {
+  const isAdmin = user.role === "Admin" || user.role === "Super Admin";
+  if (isAdmin) return { ok: true };
+
+  if (confession.status !== "visible" || !confession.isApproved) {
+    return { ok: false, status: 404, payload: { error: "Confession not found." } };
+  }
+
+  if (confession.type === "public") return { ok: true };
+
+  if (!isVerifiedOrAdmin(user)) {
+    return { ok: false, status: 403, payload: VERIFICATION_REQUIRED_PAYLOAD };
+  }
+
+  if (confession.authorId === user.id) return { ok: true };
+
+  const dbUser = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { id: true, anonymousUsername: true, realName: true, email: true },
+  });
+  const target = (confession.targetPerson || "").trim().toLowerCase();
+  if (dbUser && target) {
+    const candidates = [dbUser.id, dbUser.anonymousUsername, dbUser.realName, dbUser.email]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase());
+    if (candidates.includes(target)) return { ok: true };
+  }
+
+  const linkedInteraction = await prisma.interactionRequest.findFirst({
+    where: { confessionId: confession.id, targetUserId: user.id },
+    select: { id: true },
+  });
+  if (linkedInteraction) return { ok: true };
+
+  return { ok: false, status: 403, payload: { error: "Forbidden. You cannot access this tagged confession." } };
+}
+
+const FEED_DEFAULT_LIMIT = 30;
+const FEED_MAX_LIMIT = 50;
+
+interface FeedCursor {
+  p: boolean;
+  t: string;
+  id: string;
+}
+
+function encodeFeedCursor(item: { isPinned: boolean; createdAt: Date; id: string }): string {
+  const payload: FeedCursor = {
+    p: Boolean(item.isPinned),
+    t: item.createdAt.toISOString(),
+    id: item.id,
+  };
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+function decodeFeedCursor(raw: unknown): FeedCursor | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
+    if (
+      parsed &&
+      typeof parsed.p === "boolean" &&
+      typeof parsed.t === "string" &&
+      !Number.isNaN(Date.parse(parsed.t)) &&
+      typeof parsed.id === "string" &&
+      parsed.id.trim().length > 0
+    ) {
+      return { p: parsed.p, t: new Date(parsed.t).toISOString(), id: parsed.id };
+    }
+  } catch {}
+  return null;
+}
 
 // GET /api/confession & /api/confession/feed
 const handleGetFeed = async (req: Request, res: Response) => {
   try {
     const userId = req.user?.id;
-    let dbUser: any = null;
+    const rawLimit = req.query.limit ?? req.query.pageSize;
+    const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : FEED_DEFAULT_LIMIT;
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(FEED_MAX_LIMIT, Math.max(1, Math.floor(parsedLimit)))
+      : FEED_DEFAULT_LIMIT;
 
-    if (userId) {
-      dbUser = await prisma.user.findUnique({ where: { id: userId } });
+    let cursor: FeedCursor | null = null;
+    if (req.query.cursor !== undefined && String(req.query.cursor).trim() !== "") {
+      cursor = decodeFeedCursor(req.query.cursor);
+      if (!cursor) {
+        return res.status(400).json({ error: "Invalid cursor parameter." });
+      }
     }
 
-    const userRole = dbUser?.role || req.user?.role;
-    const userMysteryName = (dbUser?.anonymousUsername || req.user?.mysteryName || "").trim();
-    const userRealName = (dbUser?.realName || "").trim();
-    const userEmail = (dbUser?.email || req.user?.email || "").trim();
+    const userRole = req.user?.role;
+    const isAdmin = userRole === "Admin" || userRole === "Super Admin";
+    const isVerified = isVerifiedOrAdmin(req.user);
+
+    // Keep realName OUT of req.user; fetch only for verified non-admin tagged matching.
+    // (Will move into the planned authenticateJwt user-lookup cache later.)
+    let userRealName = "";
+    const userMysteryName = (req.user?.mysteryName || "").trim();
+    const userEmail = (req.user?.email || "").trim();
+
+    if (userId && !isAdmin && isVerified) {
+      const targetMatchUser = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { realName: true },
+      });
+      userRealName = (targetMatchUser?.realName || "").trim();
+    }
+
     const { college, branch, year, search } = req.query;
 
     const baseFilter: any = {
@@ -40,21 +189,37 @@ const handleGetFeed = async (req: Request, res: Response) => {
       ];
     }
 
+    // Single merged InteractionRequest query covers both tagged-visibility and isRequested badges.
+    const userRequestsSet = new Set<string>();
+    const myTaggedConfessionIds: string[] = [];
+    if (userId) {
+      const allMyInteractions = await prisma.interactionRequest.findMany({
+        where: {
+          OR: [{ targetUserId: userId }, { confessorId: userId }],
+        },
+        select: { confessionId: true, targetUserId: true, confessorAction: true },
+      });
+      const inactiveActions = new Set(["Declined", "declined", "Rejected", "rejected"]);
+      for (const r of allMyInteractions) {
+        if (!r.confessionId) continue;
+        if (r.targetUserId === userId) {
+          myTaggedConfessionIds.push(r.confessionId);
+        }
+        if (!inactiveActions.has(r.confessorAction)) {
+          userRequestsSet.add(r.confessionId);
+        }
+      }
+    }
+
     // Visibility rules:
     // 1. Admins/Super Admins see all approved stories.
-    // 2. Authenticated users see public stories PLUS tagged stories where they are author, tagged recipient, or linked in interaction.
-    // 3. Unauthenticated/Guest see public stories only.
+    // 2. Verified users see public stories PLUS tagged stories where they are author, tagged recipient, or linked in interaction.
+    // 3. Unverified users see public stories only.
     let visibilityFilter: any;
-    if (userRole === "Admin" || userRole === "Super Admin") {
+    if (isAdmin) {
       visibilityFilter = {};
-    } else if (userId && dbUser) {
-      const myTaggedInteractions = await prisma.interactionRequest.findMany({
-        where: { targetUserId: dbUser.id },
-        select: { confessionId: true },
-      });
-      const myTaggedConfessionIds = myTaggedInteractions.map((r) => r.confessionId);
-
-      const taggedConditions: any[] = [{ authorId: dbUser.id }, { targetPerson: { equals: dbUser.id } }];
+    } else if (userId && isVerified) {
+      const taggedConditions: any[] = [{ authorId: userId }, { targetPerson: { equals: userId } }];
       if (userMysteryName) {
         taggedConditions.push({ targetPerson: { equals: userMysteryName, mode: "insensitive" } });
       }
@@ -81,39 +246,69 @@ const handleGetFeed = async (req: Request, res: Response) => {
       visibilityFilter = { type: "public" };
     }
 
-    const confessions = await prisma.confession.findMany({
-      where: {
-        AND: [baseFilter, visibilityFilter],
-      },
-      include: {
-        author: true,
-        likes: true,
-        comments: true,
-      },
-      orderBy: [{ isPinned: "desc" }, { createdAt: "desc" }],
-    });
-
-    const userRequestsSet = new Set<string>();
-    if (userId) {
-      const activeRequests = await prisma.interactionRequest.findMany({
-        where: {
+    const andConditions: any[] = [baseFilter, visibilityFilter];
+    if (cursor) {
+      const cursorDate = new Date(cursor.t);
+      const afterInUnpinned = {
+        isPinned: false,
+        OR: [
+          { createdAt: { lt: cursorDate } },
+          { createdAt: cursorDate, id: { lt: cursor.id } },
+        ],
+      };
+      if (cursor.p) {
+        andConditions.push({
           OR: [
-            { targetUserId: userId },
-            { confessorId: userId },
+            {
+              isPinned: true,
+              OR: [
+                { createdAt: { lt: cursorDate } },
+                { createdAt: cursorDate, id: { lt: cursor.id } },
+              ],
+            },
+            { isPinned: false },
           ],
-          confessorAction: {
-            notIn: ["Declined", "declined", "Rejected", "rejected"],
-          },
-        },
-        select: { confessionId: true },
-      });
-      activeRequests.forEach((r) => {
-        if (r.confessionId) userRequestsSet.add(r.confessionId);
-      });
+        });
+      } else {
+        andConditions.push(afterInUnpinned);
+      }
     }
 
-    const mapped = confessions.map((c) => {
-      const isLiked = userId ? c.likes.some((l) => l.userId === userId) : false;
+    const rows = await prisma.confession.findMany({
+      where: { AND: andConditions },
+      include: {
+        author: { select: publicAuthorSelect },
+        _count: { select: { likes: true, comments: true } },
+        likes: userId
+          ? { where: { userId }, select: { userId: true }, take: 1 }
+          : { select: { userId: true }, take: 0 },
+      },
+      orderBy: [{ isPinned: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+    });
+
+    const hasMore = rows.length > limit;
+    const confessions = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor =
+      hasMore && confessions.length > 0
+        ? encodeFeedCursor(confessions[confessions.length - 1])
+        : null;
+
+    res.setHeader("X-Has-More", hasMore ? "true" : "false");
+    if (nextCursor) {
+      res.setHeader("X-Next-Cursor", nextCursor);
+    }
+
+    const mapped = confessions.map((c: any) => {
+      const isLiked = userId
+        ? Array.isArray(c.likes) && c.likes.some((l: any) => l.userId === userId)
+        : false;
+      const likeCount =
+        typeof c._count?.likes === "number"
+          ? c._count.likes
+          : Array.isArray(c.likes)
+          ? c.likes.length
+          : 0;
       const isRequested = userId ? userRequestsSet.has(c.id) : false;
       const isMine = userId
         ? c.authorId === userId
@@ -123,18 +318,13 @@ const handleGetFeed = async (req: Request, res: Response) => {
         id: c.id,
         content: c.content,
         author: c.author?.anonymousUsername || "Anonymous",
-        authorId: c.authorId,
-        authorCollege: c.collegeName || c.author?.collegeName || "Campus",
-        authorBranch: c.branch || c.author?.branch || "Student",
-        authorYear: c.yearSemester || c.author?.yearSemester || "1",
-        time: getTimeAgo(c.createdAt),
-        createdAt: c.createdAt,
-        likes: c.likes.length,
+        createdAt: c.createdAt.toISOString(),
+        likes: likeCount,
         likedByMe: isLiked,
         isRequested: isRequested,
         isMine: Boolean(isMine),
         type: c.type,
-        targetPerson: c.targetPerson,
+        targetPerson: isVerifiedOrAdmin(req.user) ? c.targetPerson : null,
         isPinned: c.isPinned,
         reportCount: c.reportCount,
       };
@@ -142,8 +332,7 @@ const handleGetFeed = async (req: Request, res: Response) => {
 
     return res.json(mapped);
   } catch (err: any) {
-    console.error("Fetch feed error:", err.message);
-    return res.status(500).json({ error: "Failed to fetch stories from database." });
+    return sendServerError(res, "confession_feed", err);
   }
 };
 
@@ -151,38 +340,55 @@ function whereFilter(filterObj: any, field: string, value: string) {
   filterObj[field] = value;
 }
 
-confessionRouter.get("/", optionalJwt, handleGetFeed);
-confessionRouter.get("/feed", optionalJwt, handleGetFeed);
-confessionRouter.get("/search", optionalJwt, handleGetFeed);
+confessionRouter.get("/", authenticateJwt, handleGetFeed);
+confessionRouter.get("/feed", authenticateJwt, handleGetFeed);
+confessionRouter.get("/search", authenticateJwt, handleGetFeed);
 
 // GET /api/confession/targeted
-confessionRouter.get("/targeted", optionalJwt, async (req: Request, res: Response) => {
+confessionRouter.get("/targeted", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
-    const userId = req.user?.id;
-    let dbUser: any = null;
-    if (userId) dbUser = await prisma.user.findUnique({ where: { id: userId } });
+    const userId = req.user!.id;
+    const dbUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, anonymousUsername: true, realName: true },
+    });
 
     const myName = (dbUser?.anonymousUsername || req.user?.mysteryName || "").trim();
     const myReal = (dbUser?.realName || "").trim();
 
-    const conditions: any[] = [];
+    const conditions: any[] = [{ targetPerson: { equals: userId } }];
     if (myName) conditions.push({ targetPerson: { contains: myName, mode: "insensitive" } });
     if (myReal) conditions.push({ targetPerson: { contains: myReal, mode: "insensitive" } });
-    if (userId) conditions.push({ targetPerson: { equals: userId } });
-
-    if (conditions.length === 0) return res.json([]);
 
     const confessions = await prisma.confession.findMany({
       where: {
         type: "tagged",
         OR: conditions,
       },
-      include: { author: true, likes: true },
+      include: {
+        author: { select: publicAuthorSelect },
+        likes: { select: { userId: true } },
+      },
+      orderBy: { createdAt: "desc" },
     });
-    return res.json(confessions);
+
+    return res.json(
+      confessions.map((c) => ({
+        id: c.id,
+        content: c.content,
+        author: c.author?.anonymousUsername || "Anonymous",
+        createdAt: c.createdAt.toISOString(),
+        likes: c.likes.length,
+        likedByMe: c.likes.some((l) => l.userId === userId),
+        isMine: c.authorId === userId,
+        type: c.type,
+        targetPerson: c.targetPerson,
+        isPinned: c.isPinned,
+        reportCount: c.reportCount,
+      }))
+    );
   } catch (err: any) {
-    console.error("Targeted confessions error:", err.message);
-    return res.status(500).json({ error: "Failed to fetch targeted stories." });
+    return sendServerError(res, "confession_targeted", err);
   }
 });
 
@@ -190,9 +396,15 @@ confessionRouter.get("/targeted", optionalJwt, async (req: Request, res: Respons
 confessionRouter.get("/my", authenticateJwt, async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id;
+    const where: any = isVerifiedOrAdmin(req.user)
+      ? { authorId: userId }
+      : { authorId: userId, type: "public" };
     const confessions = await prisma.confession.findMany({
-      where: { authorId: userId },
-      include: { author: true, likes: true },
+      where,
+      include: {
+        author: { select: publicAuthorSelect },
+        likes: { select: { userId: true } },
+      },
       orderBy: { createdAt: "desc" },
     });
     return res.json(
@@ -200,26 +412,21 @@ confessionRouter.get("/my", authenticateJwt, async (req: Request, res: Response)
         id: c.id,
         content: c.content,
         author: c.author?.anonymousUsername || "Me",
-        authorId: c.authorId,
-        authorCollege: c.collegeName || "Campus",
-        authorBranch: c.branch || "General",
-        authorYear: c.yearSemester || "1",
-        createdAt: c.createdAt,
+        createdAt: c.createdAt.toISOString(),
         likes: c.likes.length,
         likesCount: c.likes.length,
         type: c.type,
-        targetPerson: c.targetPerson,
+        targetPerson: isVerifiedOrAdmin(req.user) ? c.targetPerson : null,
         isMine: true,
       }))
     );
   } catch (err: any) {
-    console.error("Fetch my confessions error:", err.message);
-    return res.status(500).json({ error: "Failed to fetch your stories." });
+    return sendServerError(res, "confession_my", err);
   }
 });
 
 // GET /api/confession/users/search
-confessionRouter.get("/users/search", optionalJwt, async (req: Request, res: Response) => {
+confessionRouter.get("/users/search", authIpSafetyLimiter, authenticateJwt, requireVerified, searchUserLimiter, async (req: Request, res: Response) => {
   try {
     const query = String(req.query.q || req.query.search || "").trim();
     if (!query) return res.json([]);
@@ -229,73 +436,48 @@ confessionRouter.get("/users/search", optionalJwt, async (req: Request, res: Res
         isActive: true,
         OR: [
           { anonymousUsername: { contains: query, mode: "insensitive" } },
-          { realName: { contains: query, mode: "insensitive" } },
           { collegeName: { contains: query, mode: "insensitive" } },
         ],
       },
+      select: userSearchSelect,
       take: 10,
     });
 
     return res.json(
-      users.map((u: any) => ({
+      users.map((u) => ({
         id: u.id,
-        name: u.realName || u.anonymousUsername,
         secretName: u.anonymousUsername,
         college: u.collegeName || "Campus",
         branch: u.branch || "Student",
-        semester: u.yearSemester || "1",
         isVerifiedBadge: u.isVerifiedBadge || false,
       }))
     );
   } catch (err: any) {
-    console.error("User search error:", err.message);
-    return res.status(500).json({ error: "Failed to search students." });
+    return sendServerError(res, "confession_user_search", err);
   }
 });
 
 // POST /api/confession
-confessionRouter.post("/", optionalJwt, async (req: Request, res: Response) => {
+confessionRouter.post("/", authIpSafetyLimiter, authenticateJwt, postConfessionUserLimiter, async (req: Request, res: Response) => {
   try {
-    const { content, targetPerson, type, college, branch, semester, authorMysteryName, authorRealName } = req.body;
-    let userId = req.user?.id;
+    const parsed = parseBody(createConfessionSchema, req, res);
+    if (!parsed) return;
+    const { content, targetPerson, type, college, branch, semester, authorMysteryName } = parsed;
+    const userId = req.user!.id;
 
-    let user: any = null;
-    if (userId) {
-      user = await prisma.user.findUnique({ where: { id: userId } });
-      if (user && authorMysteryName && (user.anonymousUsername.startsWith("Anon_") || user.anonymousUsername !== authorMysteryName)) {
-        try {
-          user = await prisma.user.update({
-            where: { id: user.id },
-            data: {
-              anonymousUsername: authorMysteryName,
-              realName: authorRealName || user.realName || "",
-              collegeName: college || user.collegeName || "Arya (MAIN), kukas",
-              branch: branch || user.branch || "CS",
-              yearSemester: semester || user.yearSemester || "1",
-            },
-          });
-        } catch (_) {}
-      }
-    }
-
+    let user: any = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, anonymousUsername: true, realName: true, collegeName: true, branch: true, yearSemester: true },
+    });
     if (!user) {
-      // Create user with student's chosen name
-      const chosenName = authorMysteryName || "Student_" + Math.random().toString(36).substring(2, 7);
-      user = await prisma.user.create({
-        data: {
-          anonymousUsername: chosenName,
-          realName: authorRealName || chosenName,
-          email: `guest_${Date.now()}@finding.app`,
-          passwordHash: "auto_hash",
-          collegeName: college || "Arya (MAIN), kukas",
-          branch: branch || "CS",
-          yearSemester: semester || "1",
-        },
-      });
-      userId = user.id;
+      return res.status(401).json({ error: "Unauthorized." });
     }
+    // Profile fields must only be changed via PUT /api/profile (not during confession creation).
 
     const isTagged = type === "tagged" || type === 2 || Boolean(targetPerson);
+    if (isTagged && !isVerifiedOrAdmin(req.user)) {
+      return res.status(403).json(VERIFICATION_REQUIRED_PAYLOAD);
+    }
     const confessionType = isTagged ? "tagged" : "public";
 
     const confession = await prisma.confession.create({
@@ -311,7 +493,7 @@ confessionRouter.post("/", optionalJwt, async (req: Request, res: Response) => {
         status: "visible",
       },
       include: {
-        author: true,
+        author: { select: publicAuthorSelect },
       },
     });
 
@@ -372,7 +554,7 @@ confessionRouter.post("/", optionalJwt, async (req: Request, res: Response) => {
           });
         }
       } catch (notifErr: any) {
-        console.error("Tagged story notification/interaction creation error:", notifErr.message);
+        logSafeError("confession_tagged_notification", req.requestId, notifErr);
       }
     }
 
@@ -387,12 +569,7 @@ confessionRouter.post("/", optionalJwt, async (req: Request, res: Response) => {
       id: confession.id,
       content: confession.content,
       author: authorDisplayName,
-      authorId: confession.authorId,
-      authorCollege: confession.collegeName,
-      authorBranch: confession.branch,
-      authorYear: confession.yearSemester,
-      time: "Just now",
-      createdAt: confession.createdAt,
+      createdAt: confession.createdAt.toISOString(),
       likes: 0,
       likedByMe: false,
       isRequested: false,
@@ -401,24 +578,26 @@ confessionRouter.post("/", optionalJwt, async (req: Request, res: Response) => {
       isPinned: false,
     });
   } catch (err: any) {
-    console.error("Create confession error:", err.message);
-    return res.status(500).json({ error: err.message || "Failed to create confession." });
+    return sendServerError(res, "confession_create", err);
   }
 });
 
 // POST /api/confession/:id/like
-confessionRouter.post("/:id/like", authenticateJwt, async (req: Request, res: Response) => {
+confessionRouter.post("/:id/like", authIpSafetyLimiter, authenticateJwt, likeUserLimiter, async (req: Request, res: Response) => {
   try {
     const confessionId = String(req.params.id);
     const userId = req.user!.id;
 
     const confession = await prisma.confession.findUnique({
       where: { id: confessionId },
-      include: { author: true },
+      include: { author: { select: publicAuthorSelect } },
     });
 
     if (!confession) {
       return res.status(404).json({ error: "Confession not found." });
+    }
+    if (confession.type !== "public" && !isVerifiedOrAdmin(req.user)) {
+      return res.status(403).json(VERIFICATION_REQUIRED_PAYLOAD);
     }
 
     const existing = await prisma.confessionLike.findUnique({
@@ -445,20 +624,67 @@ confessionRouter.post("/:id/like", authenticateJwt, async (req: Request, res: Re
       });
       liked = true;
 
-      // In-app notification for story author
+      // Coalesced in-app notification for story author (ignores self-likes).
       if (confession.authorId && confession.authorId !== userId) {
         try {
-          const liker = await prisma.user.findUnique({ where: { id: userId } });
-          const notif = await prisma.notification.create({
-            data: {
+          const actorHandle = (req.user?.mysteryName || "Someone").trim() || "Someone";
+          const snippet = confession.content.substring(0, 40);
+          const matchToken = `"confessionId":${JSON.stringify(confessionId)}`;
+
+          const unreadExisting = await prisma.notification.findFirst({
+            where: {
               userId: confession.authorId,
               type: "StoryLiked",
-              title: "New Like on your Story! ❤️",
-              body: `${liker?.anonymousUsername || "Someone"} liked your story: "${confession.content.substring(0, 40)}..."`,
+              isRead: false,
+              data: { contains: matchToken },
             },
+            orderBy: { createdAt: "desc" },
+            select: { id: true, data: true },
           });
-          emitToUser(confession.authorId, "NotificationReceived", notif);
-        } catch (_) {}
+
+          let notif: any;
+          if (unreadExisting) {
+            let prevCount = 1;
+            try {
+              const parsed = JSON.parse(unreadExisting.data || "{}");
+              if (typeof parsed.count === "number" && parsed.count >= 1) {
+                prevCount = parsed.count;
+              }
+            } catch {}
+            const nextCount = prevCount + 1;
+            const others = nextCount - 1;
+            const body =
+              others === 1
+                ? `${actorHandle} and 1 other liked your story: "${snippet}..."`
+                : `${actorHandle} and ${others} others liked your story: "${snippet}..."`;
+
+            notif = await prisma.notification.update({
+              where: { id: unreadExisting.id },
+              data: {
+                title: "New Likes on your Story! ❤️",
+                body,
+                data: JSON.stringify({ confessionId, count: nextCount }),
+                createdAt: new Date(),
+              },
+            });
+          } else {
+            notif = await prisma.notification.create({
+              data: {
+                userId: confession.authorId,
+                type: "StoryLiked",
+                title: "New Like on your Story! ❤️",
+                body: `${actorHandle} liked your story: "${snippet}..."`,
+                data: JSON.stringify({ confessionId, count: 1 }),
+              },
+            });
+          }
+
+          if (shouldEmitLikeNotification(confession.authorId, confessionId)) {
+            emitToUser(confession.authorId, "NotificationReceived", notif);
+          }
+        } catch (notifErr) {
+          logSafeError("confession_like_notification", req.requestId, notifErr);
+        }
       }
     }
 
@@ -469,69 +695,79 @@ confessionRouter.post("/:id/like", authenticateJwt, async (req: Request, res: Re
 
     return res.json({ id: confessionId, liked, likes: totalLikes, likesCount: totalLikes });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "confession_like", err);
   }
 });
 
 // GET /api/confession/:id/comments
-confessionRouter.get("/:id/comments", async (req: Request, res: Response) => {
+confessionRouter.get("/:id/comments", authenticateJwt, async (req: Request, res: Response) => {
   try {
     const confessionId = String(req.params.id);
+    const confession = await prisma.confession.findUnique({
+      where: { id: confessionId },
+      select: { id: true, type: true, authorId: true, targetPerson: true, status: true, isApproved: true },
+    });
+    if (!confession) {
+      return res.status(404).json({ error: "Confession not found." });
+    }
+    const access = await canAccessConfession(req.user!, confession);
+    if (!access.ok) {
+      return res.status(access.status).json(access.payload);
+    }
     const comments = await prisma.confessionComment.findMany({
       where: { confessionId },
-      include: { author: true },
+      include: { author: { select: publicAuthorSelect } },
       orderBy: { createdAt: "asc" },
     });
     return res.json(
-      comments.map((c: any) => ({
+      comments.map((c) => ({
         id: c.id,
         content: c.content,
         author: c.author?.anonymousUsername || "Anonymous",
-        time: getTimeAgo(c.createdAt),
+        createdAt: c.createdAt.toISOString(),
       }))
     );
   } catch (err: any) {
-    return res.json([]);
+    return sendServerError(res, "confession_comments_list", err);
   }
 });
 
 // POST /api/confession/:id/comments
-confessionRouter.post("/:id/comments", optionalJwt, async (req: Request, res: Response) => {
+confessionRouter.post("/:id/comments", authIpSafetyLimiter, authenticateJwt, requireVerified, commentUserLimiter, async (req: Request, res: Response) => {
   try {
     const confessionId = String(req.params.id);
-    let userId = req.user?.id;
-    if (!userId) {
-      const guest = await prisma.user.findFirst();
-      userId = guest?.id || "";
+    const userId = req.user!.id;
+    const parsed = parseBody(createCommentSchema, req, res);
+    if (!parsed) return;
+    const rawContent = parsed.content;
+    const confession = await prisma.confession.findUnique({
+      where: { id: confessionId },
+      select: { id: true, type: true, authorId: true, targetPerson: true, status: true, isApproved: true },
+    });
+    if (!confession) {
+      return res.status(404).json({ error: "Confession not found." });
     }
-    const { content } = req.body;
+    const access = await canAccessConfession(req.user!, confession);
+    if (!access.ok) {
+      return res.status(access.status).json(access.payload);
+    }
+
     const comment = await prisma.confessionComment.create({
       data: {
         confessionId,
         authorId: userId,
-        content: content || "",
+        content: rawContent,
       },
-      include: { author: true },
+      include: { author: { select: publicAuthorSelect } },
     });
     return res.json({
       id: comment.id,
       content: comment.content,
-      author: (comment as any).author?.anonymousUsername || "Anonymous",
-      time: "Just now",
+      author: comment.author?.anonymousUsername || "Anonymous",
+      createdAt: comment.createdAt.toISOString(),
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "confession_comment_create", err);
   }
 });
-
-function getTimeAgo(date: Date): string {
-  const seconds = Math.floor((Date.now() - new Date(date).getTime()) / 1000);
-  if (seconds < 60) return "Just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
 

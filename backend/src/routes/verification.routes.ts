@@ -1,60 +1,80 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
-import { optionalJwt } from "../middleware/auth";
+import { authenticateJwt } from "../middleware/auth";
+import { authIpSafetyLimiter, uploadIdUserLimiter } from "../middleware/rateLimiters";
+import { requireJsonContentType } from "../utils/idPhoto";
+import { idPhotoStorage, validateAndReencodeIdPhoto } from "../services/idPhotoStorage";
 
 export const verificationRouter = Router();
 
 // POST /api/verification/upload
-verificationRouter.post("/upload", optionalJwt, async (req: Request, res: Response) => {
-  try {
-    const userId = req.user?.id;
-    const { studentIdPhotoUrl, capturedIdImage } = req.body;
-    const photo = studentIdPhotoUrl || capturedIdImage;
+verificationRouter.post(
+  "/upload",
+  authIpSafetyLimiter,
+  authenticateJwt,
+  uploadIdUserLimiter,
+  requireJsonContentType,
+  async (req: Request, res: Response) => {
+    try {
+      // Act strictly on the verified JWT subject; ignore any client-supplied identity.
+      const userId = req.user!.id;
+      const { studentIdPhotoUrl, capturedIdImage } = req.body ?? {};
+      const processed = await validateAndReencodeIdPhoto(studentIdPhotoUrl || capturedIdImage);
+      if (!processed.ok) {
+        return res.status(processed.status).json({ error: processed.error });
+      }
 
-    if (!photo) {
-      return res.status(400).json({ error: "Photo is required." });
-    }
+      if (!idPhotoStorage.isConfigured()) {
+        return res.status(503).json({ error: "ID photo storage is temporarily unavailable." });
+      }
 
-    if (userId) {
+      const photoKey = await idPhotoStorage.uploadProcessedPhoto(processed.buffer);
+
       await prisma.user.update({
         where: { id: userId },
-        data: { studentIdPhotoUrl: photo },
+        data: { studentIdPhotoKey: photoKey, studentIdPhotoUrl: null },
+        select: { id: true },
       });
 
       const verification = await prisma.studentVerification.create({
         data: {
           userId,
-          studentIdPhotoUrl: photo,
+          studentIdPhotoKey: photoKey,
+          studentIdPhotoUrl: null,
           status: "Pending",
         },
+        select: { id: true },
       });
 
-      return res.json({ success: true, verificationId: verification.id });
+      return res.json({ success: true, verificationId: verification.id, hasIdPhoto: true });
+    } catch {
+      return res.status(500).json({ error: "Failed to upload ID photo." });
     }
-
-    return res.json({ success: true });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
   }
-});
+);
 
 // GET /api/verification/status
-verificationRouter.get("/status", optionalJwt, async (req: Request, res: Response) => {
+verificationRouter.get("/status", authenticateJwt, async (req: Request, res: Response) => {
   try {
-    const userId = req.user?.id;
-    if (!userId) return res.json({ status: "None" });
+    const userId = req.user!.id;
 
-    const verification = await prisma.studentVerification.findFirst({
-      where: { userId },
-      orderBy: { submittedAt: "desc" },
-    });
+    const [user, verification] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: { isVerifiedBadge: true },
+      }),
+      prisma.studentVerification.findFirst({
+        where: { userId },
+        orderBy: { submittedAt: "desc" },
+        select: { status: true },
+      }),
+    ]);
 
     return res.json({
-      status: verification ? verification.status : "None",
-      isVerifiedBadge: verification?.status === "Approved",
+      status: verification ? verification.status : user?.isVerifiedBadge ? "Approved" : "None",
+      isVerifiedBadge: Boolean(user?.isVerifiedBadge),
     });
-  } catch (err: any) {
-    return res.json({ status: "None" });
+  } catch {
+    return res.status(500).json({ error: "Failed to fetch verification status." });
   }
 });
-

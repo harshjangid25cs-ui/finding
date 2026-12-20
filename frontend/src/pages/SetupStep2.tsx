@@ -1,10 +1,11 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, ArrowRight, ChevronDown, Phone, Mail, Eye, EyeOff, Sparkles, Check, Send, ShieldCheck, KeyRound, RefreshCw, UserCheck } from "lucide-react";
 import { useAppStore, useUser } from "../store/AppContext";
 import { authService, apiFetch } from "../services/apiClient";
 import { CAMPUS_INTERESTS, getRandomMemeCat } from "../utils/memeCats";
 import { generateAiAnonymousNames } from "../utils/aiNameGenerator";
+import { TurnstileWidget } from "../components/TurnstileWidget";
 
 export function SetupStep2() {
   const navigate = useNavigate();
@@ -18,21 +19,27 @@ export function SetupStep2() {
   const [section, setSection] = useState(user?.section || "");
   const [mobile, setMobile] = useState(user?.mobile || "");
   const [email, setEmail] = useState(user?.email || "");
-  const [password, setPassword] = useState(user?.password || "");
+  const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [selectedInterests, setSelectedInterests] = useState<string[]>(user?.interests || []);
   const [errorMessage, setErrorMessage] = useState("");
 
-  // Configurable OTP Toggle via Environment Variable (VITE_REQUIRE_EMAIL_OTP = "true" | "false")
-  const isOtpRequired = import.meta.env.VITE_REQUIRE_EMAIL_OTP === "true";
+  // Email OTP verification is always enforced server-side.
+  const isOtpRequired = true;
 
   // Email Verification OTP State
   const [emailOtp, setEmailOtp] = useState("");
+  const [emailVerificationToken, setEmailVerificationToken] = useState<string>("");
   const [otpSent, setOtpSent] = useState(false);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
   const [otpLoading, setOtpLoading] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [otpNotice, setOtpNotice] = useState<string>("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileReset, setTurnstileReset] = useState(0);
+  const [contactPref, setContactPref] = useState("");
+  const formMountedPerfRef = useRef<number>(typeof performance !== "undefined" ? performance.now() : 0);
+  const handleTurnstileToken = useCallback((token: string) => setTurnstileToken(token), []);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -53,13 +60,22 @@ export function SetupStep2() {
     try {
       const res = await apiFetch("/auth/send-email-verification", {
         method: "POST",
-        body: JSON.stringify({ email: email.trim() }),
+        body: JSON.stringify({
+          email: email.trim(),
+          ...(turnstileToken ? { turnstileToken } : {}),
+          ...(contactPref ? { contact_pref_x1: contactPref } : {}),
+          formElapsedMs: Math.round(
+  (typeof performance !== "undefined" ? performance.now() : 0) - formMountedPerfRef.current
+),
+        }),
       });
+      setTurnstileReset((n) => n + 1);
       setOtpSent(true);
       setResendCooldown(60);
       setEmailOtp(""); // User enters the OTP received in their Gmail
       setOtpNotice(res.message || "Verification code sent to your email. Please check your inbox / spam folder.");
     } catch (err: any) {
+      setTurnstileReset((n) => n + 1);
       setErrorMessage(err.message || "Failed to send verification code.");
     } finally {
       setOtpLoading(false);
@@ -74,10 +90,14 @@ export function SetupStep2() {
     setOtpLoading(true);
     setErrorMessage("");
     try {
-      await apiFetch("/auth/verify-email-otp", {
+      const res = await apiFetch("/auth/verify-email-otp", {
         method: "POST",
         body: JSON.stringify({ email: email.trim(), otp: emailOtp.trim() }),
       });
+      if (!res?.emailVerificationToken) {
+        throw new Error("Verification proof missing. Please request a new code.");
+      }
+      setEmailVerificationToken(res.emailVerificationToken);
       setIsEmailVerified(true);
       setOtpNotice("");
     } catch (err: any) {
@@ -129,8 +149,8 @@ export function SetupStep2() {
       setErrorMessage("Please click 'Send OTP' and verify your email with the 6-digit code before continuing.");
       return;
     }
-    if (!password.trim()) {
-      setErrorMessage("Please enter a password.");
+    if (password.length < 8) {
+      setErrorMessage("Password must be at least 8 characters long.");
       return;
     }
     if (selectedInterests.length < 5) {
@@ -146,7 +166,6 @@ export function SetupStep2() {
     dispatch({ type: "SET_USER_FIELD", field: "section", value: section });
     dispatch({ type: "SET_USER_FIELD", field: "mobile", value: mobile.trim() });
     dispatch({ type: "SET_USER_FIELD", field: "email", value: email.trim() });
-    dispatch({ type: "SET_USER_FIELD", field: "password", value: password });
     dispatch({ type: "SET_USER_FIELD", field: "interests", value: selectedInterests });
     if (!user?.avatarMemeGif) {
       dispatch({ type: "SET_USER_FIELD", field: "avatarMemeGif", value: getRandomMemeCat() });
@@ -164,10 +183,19 @@ export function SetupStep2() {
         yearSemester: semester,
         branch: branch,
         mobileNumber: mobile.trim(),
-        capturedIdImage: null
+        capturedIdImage: null,
+        emailVerificationToken,
+        ...(turnstileToken ? { turnstileToken } : {}),
+        ...(contactPref ? { contact_pref_x1: contactPref } : {}),
+        formElapsedMs: Math.round(
+  (typeof performance !== "undefined" ? performance.now() : 0) - formMountedPerfRef.current
+),
       };
       await authService.register(payload);
+      // Clear password from component memory immediately after successful registration
+      setPassword("");
     } catch (err: any) {
+      setTurnstileReset((n) => n + 1);
       setErrorMessage(err.message || "An account with this email or mobile number already exists. Please sign in instead.");
       return;
     }
@@ -190,6 +218,17 @@ export function SetupStep2() {
       </header>
 
       <div className="w-full mb-6">
+        {/* Honeypot field: hidden from real users; bots that fill it are rejected server-side */}
+        <input
+          type="text"
+          name="contact_pref_x1"
+          value={contactPref}
+          onChange={(e) => setContactPref(e.target.value)}
+          tabIndex={-1}
+          autoComplete="off"
+          aria-hidden="true"
+          style={{ position: "absolute", left: "-9999px", opacity: 0, pointerEvents: "none" }}
+        />
         <div className="flex justify-between items-center mb-2">
           <span className="text-xs font-bold uppercase tracking-widest text-on-surface-variant">Step 2 of 3</span>
           <span className="text-xs font-bold uppercase tracking-widest text-primary">66%</span>
@@ -414,7 +453,9 @@ export function SetupStep2() {
                 onChange={(e) => {
                   setEmail(e.target.value);
                   setIsEmailVerified(false);
+                  setEmailVerificationToken("");
                   setOtpSent(false);
+                  setEmailOtp("");
                   if (errorMessage) setErrorMessage("");
                 }}
                 className="w-full h-full pl-14 pr-4 rounded-xl neo-inset text-base text-on-surface placeholder:text-outline-variant focus:outline-none focus:ring-2 focus:ring-primary/20 transition-all bg-transparent"
@@ -450,6 +491,19 @@ export function SetupStep2() {
                     {otpNotice}
                   </p>
                 )}
+                <p className="text-[11px] text-on-surface-variant">
+                  Check your spam or junk folder if you do not see the email within a minute.
+                </p>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleSendOtp}
+                    disabled={otpLoading || resendCooldown > 0}
+                    className="text-[11px] font-semibold text-primary disabled:opacity-50 cursor-pointer"
+                  >
+                    {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : "Resend code"}
+                  </button>
+                </div>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -589,6 +643,8 @@ export function SetupStep2() {
               <span className="font-bold text-primary text-sm">@{secretName || user?.secretName || "AnonUser"}</span>
             </div>
           </div>
+
+          <TurnstileWidget onToken={handleTurnstileToken} resetSignal={turnstileReset} />
 
           {errorMessage && (
             <p className="text-xs font-bold text-red-500 text-center animate-fade-in bg-red-500/10 py-2.5 px-4 rounded-xl border border-red-500/20">

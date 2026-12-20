@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { env } from "./config/env";
+import { logSafeError } from "./utils/errorHandler";
 
 export const prisma = new PrismaClient({
   datasources: {
@@ -12,9 +13,9 @@ export const prisma = new PrismaClient({
 
 prisma.$connect()
   .then(() => {
-    console.log("Connected to PostgreSQL / Supabase successfully via Prisma");
+    console.log("Connected to PostgreSQL successfully via Prisma");
   })
   .catch((err) => {
-    console.error("Prisma Database Connection Error:", err.message);
+    logSafeError("prisma_connect", undefined, err);
   });
 

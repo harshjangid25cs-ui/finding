@@ -1,4 +1,6 @@
 import React, { useState, useRef, ChangeEvent, useEffect } from "react";
+import { formatTimeIst, formatFullIst } from "../utils/time";
+import { useSmartPoll } from "../hooks/useSmartPoll";
 import {
   ArrowLeft,
   MoreVertical,
@@ -17,6 +19,41 @@ import { useNavigate, useLocation, useParams } from "react-router-dom";
 import { useAppStore, useChats } from "../store/AppContext";
 import { chatService, realtimeChat, apiFetch } from "../services/apiClient";
 
+function mapHubErrorMessage(code?: string): string {
+  switch (code) {
+    case "RATE_LIMIT_EXCEEDED":
+      return "You're sending messages too fast. Please wait a moment and try again.";
+    case "MESSAGE_TOO_LONG":
+      return "Message is too long (maximum 4,000 characters).";
+    case "ROOM_INACTIVE":
+      return "This chat has been paused. You can still read past messages.";
+    case "ROOM_ACCESS_DENIED":
+      return "You don't have access to this chat.";
+    case "VERIFICATION_REQUIRED":
+      return "Verify your student ID to send messages.";
+    default:
+      return "Couldn't complete chat action. Please try again.";
+  }
+}
+
+function mapRestSendError(err: any): string {
+  if (err?.code === "VERIFICATION_REQUIRED") {
+    return "Verify your student ID to send messages.";
+  }
+  switch (err?.status) {
+    case 429:
+      return "You're sending messages too fast. Please wait before sending again.";
+    case 400:
+      return "Message couldn't be sent. Check length (max 4,000 characters) and try again.";
+    case 403:
+      return "You can't send messages in this chat right now.";
+    case 404:
+      return "This chat could not be found.";
+    default:
+      return "Message couldn't be sent. Please check your connection and try again.";
+  }
+}
+
 export function Chat() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -33,6 +70,99 @@ export function Chat() {
   const [showCameraModal, setShowCameraModal] = useState(false);
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
   const [isPartnerTyping, setIsPartnerTyping] = useState(false);
+  const [chatError, setChatError] = useState<string>("");
+  const [retryUntilMs, setRetryUntilMs] = useState<number>(0);
+  const [cooldownSec, setCooldownSec] = useState<number>(0);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [hasOlderMessages, setHasOlderMessages] = useState<boolean>(false);
+  const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const shouldScrollBottomRef = useRef<boolean>(true);
+  const messagesRef = useRef<any[]>([]);
+  const lastCursorRef = useRef<string | null>(null);
+
+  const encodeClientAfterCursor = (msg?: { id: number | string; sentAt?: string }) => {
+    if (!msg || !msg.sentAt || typeof msg.id !== "string" || msg.id.startsWith("msg-")) return null;
+    try {
+      const json = JSON.stringify({ t: new Date(msg.sentAt).toISOString(), id: msg.id });
+      const b64 = btoa(unescape(encodeURIComponent(json)))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+      return b64;
+    } catch {
+      return null;
+    }
+  };
+
+  const mergeIncomingMessages = (incoming: any[]) => {
+    if (incoming.length === 0) return;
+    setMessages((prev) => {
+      const prevIds = new Set(prev.map((m) => String(m.id)));
+      const unique = incoming.filter((m) => !prevIds.has(String(m.id)));
+      if (unique.length === 0) return prev;
+      shouldScrollBottomRef.current = true;
+      return [...prev, ...unique];
+    });
+  };
+
+  const runCatchUp = async (signal?: AbortSignal) => {
+    if (!chatId) return;
+    const mySecret = (state.user?.secretName || "").toLowerCase().trim();
+    const myName = (state.user?.name || "").toLowerCase().trim();
+    const myUserId = (state.user as any)?.id;
+    const mapSender = (m: any) => {
+      const sName = (m.senderName || "").toLowerCase().trim();
+      return m.sender === "me" ||
+        (myUserId && m.senderId === myUserId) ||
+        (mySecret && sName === mySecret) ||
+        (myName && sName === myName)
+        ? "me"
+        : "them";
+    };
+
+    const currentMsgs = messagesRef.current;
+    const lastMsg = currentMsgs.length > 0 ? currentMsgs[currentMsgs.length - 1] : undefined;
+    const afterCursor = lastCursorRef.current || encodeClientAfterCursor(lastMsg as any);
+
+    const { items } = await chatService.getMessagesWithMeta(
+      chatId,
+      50,
+      null,
+      true,
+      afterCursor,
+      signal
+    );
+    if (!Array.isArray(items) || items.length === 0) return;
+    const mapped = items.map((m: any) => ({
+      id: m.id || Date.now() + Math.random(),
+      sender: mapSender(m),
+      text: m.text || m.content || "",
+      sentAt: m.sentAt || m.createdAt || new Date().toISOString(),
+      time: formatTimeIst(m.sentAt || m.createdAt || m.time) || formatTimeIst(Date.now()),
+    }));
+    const lastLoaded = mapped[mapped.length - 1];
+    const encoded = encodeClientAfterCursor(lastLoaded);
+    if (encoded) lastCursorRef.current = encoded;
+    mergeIncomingMessages(mapped);
+  };
+
+  useEffect(() => {
+    if (retryUntilMs <= Date.now()) {
+      setCooldownSec(0);
+      return;
+    }
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((retryUntilMs - Date.now()) / 1000));
+      setCooldownSec(remaining);
+      if (remaining === 0) {
+        setRetryUntilMs(0);
+      }
+    };
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [retryUntilMs]);
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -53,6 +183,7 @@ export function Chat() {
       time: string;
     }>
   >(chats.find(c => c.id === chatId)?.messages ?? []);
+  messagesRef.current = messages;
 
   // Fetch chatroom metadata (partner name) if missing
   useEffect(() => {
@@ -87,17 +218,23 @@ export function Chat() {
       return isMe ? "me" : "them";
     };
 
-    // 1. Initial silent load
-    chatService.getMessages(chatId, 1, true)
-      .then((res: any) => {
-        if (isMounted && Array.isArray(res) && res.length > 0) {
-          const loaded = res.map((m: any) => ({
+    // 1. Initial silent load (newest 50 messages in chronological order)
+    chatService.getMessagesWithMeta(chatId, 50, null, true)
+      .then(({ items, nextCursor, hasMore }) => {
+        if (isMounted && Array.isArray(items)) {
+          const loaded = items.map((m: any) => ({
             id: m.id || Date.now() + Math.random(),
             sender: mapMsgSender(m),
             text: m.text || m.content || "",
-            time: m.time || (m.sentAt ? new Date(m.sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Now")
+            sentAt: m.sentAt || m.createdAt || new Date().toISOString(),
+            time: formatTimeIst(m.sentAt || m.createdAt || m.time) || formatTimeIst(Date.now()),
           }));
+          shouldScrollBottomRef.current = true;
           setMessages(loaded);
+          setOlderCursor(nextCursor);
+          setHasOlderMessages(hasMore);
+          const lastItem = loaded[loaded.length - 1];
+          lastCursorRef.current = encodeClientAfterCursor(lastItem);
         }
       })
       .catch(err => console.warn("Load messages note:", err));
@@ -123,7 +260,8 @@ export function Chat() {
           id: newMsg.id || Date.now() + Math.random(),
           sender: "them",
           text: newMsg.text || newMsg.content || "",
-          time: newMsg.time || new Date(newMsg.sentAt || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          sentAt: newMsg.sentAt || new Date().toISOString(),
+          time: formatTimeIst(newMsg.sentAt || Date.now()),
         };
 
         setMessages((prev) => {
@@ -145,44 +283,90 @@ export function Chat() {
         } else {
           setIsPartnerTyping(false);
         }
+      },
+      (hubErr) => {
+        if (!isMounted) return;
+        setChatError(mapHubErrorMessage(hubErr?.code));
+        if (hubErr?.code === "RATE_LIMIT_EXCEEDED") {
+          setRetryUntilMs(Date.now() + 10_000);
+        }
+      },
+      {
+        onConnected: () => {
+          if (!isMounted) return;
+          setWsConnected(true);
+        },
+        onDisconnected: () => {
+          if (!isMounted) return;
+          setWsConnected(false);
+        },
+        onReconnected: () => {
+          if (!isMounted) return;
+          void runCatchUp();
+        },
       }
     );
 
-    // 3. Background sync every 3s
-    const interval = setInterval(() => {
-      if (!isMounted) return;
-      chatService.getMessages(chatId, 1, true)
-        .then((res: any) => {
-          if (isMounted && Array.isArray(res) && res.length > 0) {
-            const loaded = res.map((m: any) => ({
-              id: m.id || Date.now() + Math.random(),
-              sender: mapMsgSender(m),
-              text: m.text || m.content || "",
-              time: m.time || (m.sentAt ? new Date(m.sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Now")
-            }));
-            setMessages(loaded);
-          }
-        })
-        .catch(() => {});
-    }, 3000);
-
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      setWsConnected(false);
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
       if (myTypingDebounceRef.current) clearTimeout(myTypingDebounceRef.current);
       realtimeChat.disconnect();
     };
   }, [chatId, state.user]);
 
+  // Catch-up via `after` cursor: 60s safety sync while WS connected, 30s fallback when disconnected
+  // (pauses on hidden tabs, refreshes once when tab returns visible, aborts on unmount).
+  useSmartPoll((signal) => runCatchUp(signal), wsConnected ? 60_000 : 30_000, {
+    enabled: Boolean(chatId),
+    runImmediately: false,
+  });
+
+  const handleLoadOlderMessages = () => {
+    if (!chatId || !hasOlderMessages || !olderCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    const mySecret = (state.user?.secretName || "").toLowerCase().trim();
+    const myName = (state.user?.name || "").toLowerCase().trim();
+    const myUserId = (state.user as any)?.id;
+    chatService
+      .getMessagesWithMeta(chatId, 50, olderCursor, true)
+      .then(({ items, nextCursor, hasMore }) => {
+        const mapped = items.map((m: any) => {
+          const sName = (m.senderName || "").toLowerCase().trim();
+          const isMe =
+            m.sender === "me" ||
+            (myUserId && m.senderId === myUserId) ||
+            (mySecret && sName === mySecret) ||
+            (myName && sName === myName);
+          return {
+            id: m.id || Date.now() + Math.random(),
+            sender: isMe ? "me" : "them",
+            text: m.text || m.content || "",
+            sentAt: m.sentAt || m.createdAt || new Date().toISOString(),
+            time: formatTimeIst(m.sentAt || m.createdAt || m.time) || formatTimeIst(Date.now()),
+          };
+        });
+        shouldScrollBottomRef.current = false;
+        setMessages((prev) => {
+          const prevIds = new Set(prev.map((m) => m.id));
+          const uniqueOlder = mapped.filter((m) => !prevIds.has(m.id));
+          return [...uniqueOlder, ...prev];
+        });
+        setOlderCursor(nextCursor);
+        setHasOlderMessages(hasMore);
+      })
+      .catch(() => {})
+      .finally(() => setLoadingOlder(false));
+  };
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (shouldScrollBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
   }, [messages, isPartnerTyping]);
 
-  const getTimeStr = () => {
-    const now = new Date();
-    return now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  };
+  const getTimeStr = () => formatTimeIst(Date.now());
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
@@ -199,9 +383,13 @@ export function Chat() {
   };
 
   const handleSendMessage = (textToSend?: string) => {
-    const text = textToSend ?? messageText;
-    if (!text.trim()) return;
-    
+    const rawText = textToSend ?? messageText;
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    if (cooldownSec > 0) return;
+
+    setChatError("");
+
     if (chatId) {
       const myName = state.user?.secretName || state.user?.name || "Me";
       realtimeChat.sendTyping(chatId, "me", myName, false);
@@ -211,17 +399,17 @@ export function Chat() {
     const newMsg = {
       id: tempId,
       sender: "me",
-      text: text.trim(),
+      text: trimmed,
       time: getTimeStr(),
     };
-    
+
     setMessages((prev) => [...prev, newMsg]);
     dispatch({ type: "SEND_MESSAGE", chatId: chatId!, message: newMsg as any });
-    
+
     if (!textToSend) setMessageText("");
 
     if (chatId) {
-      chatService.sendMessage(chatId, text.trim(), true)
+      chatService.sendMessage(chatId, trimmed, true)
         .then((res: any) => {
           if (res && res.id) {
             setMessages((prev) =>
@@ -229,7 +417,20 @@ export function Chat() {
             );
           }
         })
-        .catch(err => console.warn("Live send message notice:", err));
+        .catch((err: any) => {
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          if (!textToSend) {
+            setMessageText((curr) => (curr ? curr : trimmed));
+          }
+          setChatError(mapRestSendError(err));
+          if (err?.status === 429) {
+            const waitSec =
+              typeof err.retryAfterSeconds === "number" && err.retryAfterSeconds > 0
+                ? err.retryAfterSeconds
+                : 60;
+            setRetryUntilMs(Date.now() + waitSec * 1000);
+          }
+        });
     }
   };
 
@@ -439,6 +640,19 @@ export function Chat() {
           </span>
         </div>
 
+        {hasOlderMessages && (
+          <div className="flex justify-center my-1">
+            <button
+              type="button"
+              onClick={handleLoadOlderMessages}
+              disabled={loadingOlder}
+              className="text-xs font-bold px-4 py-1.5 rounded-full bg-surface-container-high border border-outline-variant text-primary hover:bg-surface-container-highest transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {loadingOlder ? "Loading..." : "Load older messages"}
+            </button>
+          </div>
+        )}
+
         {messages.map((msg) => (
           <div
             key={msg.id}
@@ -543,6 +757,26 @@ export function Chat() {
           </div>
         )}
 
+        {chatError && (
+          <div
+            role="alert"
+            className="max-w-3xl mx-auto w-full mb-2 px-3.5 py-2 rounded-xl bg-error-container/80 text-on-error-container text-xs font-semibold flex items-center justify-between gap-2"
+          >
+            <span>
+              {chatError}
+              {cooldownSec > 0 ? ` (${cooldownSec}s)` : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => setChatError("")}
+              className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label="Dismiss error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -580,7 +814,8 @@ export function Chat() {
 
           <button
             type="submit"
-            className="w-11 h-11 shrink-0 flex items-center justify-center rounded-[40%_60%_70%_30%/40%_50%_60%_50%] bg-primary text-on-primary shadow-xs hover:opacity-90 transition-opacity active:scale-95 cursor-pointer"
+            disabled={cooldownSec > 0}
+            className="w-11 h-11 shrink-0 flex items-center justify-center rounded-[40%_60%_70%_30%/40%_50%_60%_50%] bg-primary text-on-primary shadow-xs hover:opacity-90 transition-opacity active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Send className="w-5 h-5" />
           </button>

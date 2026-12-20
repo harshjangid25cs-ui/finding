@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
+import { formatDateTimeIst, formatFullIst, formatTimeIst, formatRelativeIst, useNowTick } from '../../utils/time';
 import { ChatThread } from '../types/models';
 import { MessageCircleHeart, MessagesSquare, Sparkles } from 'lucide-react';
 
@@ -89,8 +90,8 @@ export default function Chats() {
                         <span className="font-bold text-xs text-on-surface truncate">
                           @{user1Name} <span className="opacity-60 text-[10px]">vs</span> @{user2Name}
                         </span>
-                        <span className="text-[10px] text-on-surface-variant ml-1 shrink-0">
-                          {new Date(thread.time).toLocaleDateString([], { month: 'short', day: 'numeric' })}
+                        <span className="text-[10px] text-on-surface-variant ml-1 shrink-0" title={formatFullIst(thread.time)}>
+                          {formatRelativeIst(thread.time)}
                         </span>
                       </div>
                       <p className="text-xs text-on-surface-variant truncate">
@@ -204,11 +205,8 @@ export default function Chats() {
                             </div>
 
                             {/* Time */}
-                            <span className="text-[9px] text-on-surface-variant mt-0.5 px-1 font-medium">
-                              {new Date(msg.time).toLocaleTimeString([], {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}
+                            <span className="text-[9px] text-on-surface-variant mt-0.5 px-1 font-medium" title={formatFullIst(msg.time)}>
+                              {formatTimeIst(msg.time)}
                             </span>
                           </div>
                         );

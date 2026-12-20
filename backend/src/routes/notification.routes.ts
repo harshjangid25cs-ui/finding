@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
 import { authenticateJwt } from "../middleware/auth";
+import { sendServerError } from "../utils/errorHandler";
 
 export const notificationRouter = Router();
 
@@ -8,10 +9,13 @@ export const notificationRouter = Router();
 notificationRouter.get("/", authenticateJwt, async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id;
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 30;
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 30;
 
     const notifications = await prisma.notification.findMany({
       where: { userId },
       orderBy: { createdAt: "desc" },
+      take: limit,
     });
 
     return res.json(
@@ -25,8 +29,7 @@ notificationRouter.get("/", authenticateJwt, async (req: Request, res: Response)
       }))
     );
   } catch (err: any) {
-    console.error("Fetch notifications error:", err.message);
-    return res.status(500).json({ error: "Failed to fetch notifications from database." });
+    return sendServerError(res, "notifications_list", err);
   }
 });
 
@@ -51,7 +54,7 @@ notificationRouter.put("/:id/read", authenticateJwt, async (req: Request, res: R
     });
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "notifications_mark_read", err);
   }
 });
 

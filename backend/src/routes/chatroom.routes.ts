@@ -1,26 +1,33 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
-import { authenticateJwt } from "../middleware/auth";
+import { authenticateJwt, requireVerified } from "../middleware/auth";
 import { broadcastToChatRoom } from "../websocket/chatHub";
 import { getAuthorizedChatRoom } from "../services/chatRoomAuth";
+import { publicAuthorSelect } from "../db/userSelects";
+import { sendServerError, logSafeError } from "../utils/errorHandler";
+import { authIpSafetyLimiter, chatMessageUserLimiter } from "../middleware/rateLimiters";
+import { parseBody, chatMessageSchema } from "../validation/schemas";
 
 export const chatRoomRouter = Router();
 
 // GET /api/chatroom — Get all active chat rooms for current user
-chatRoomRouter.get("/", authenticateJwt, async (req: Request, res: Response) => {
+chatRoomRouter.get("/", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id;
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
 
     const rooms = await prisma.chatRoom.findMany({
       where: {
         OR: [{ user1Id: userId }, { user2Id: userId }],
       },
       include: {
-        user1: true,
-        user2: true,
+        user1: { select: publicAuthorSelect },
+        user2: { select: publicAuthorSelect },
         messages: { orderBy: { sentAt: "desc" }, take: 1 },
       },
       orderBy: { createdAt: "desc" },
+      take: limit,
     });
 
     const mapped = rooms.map((r) => {
@@ -39,11 +46,11 @@ chatRoomRouter.get("/", authenticateJwt, async (req: Request, res: Response) => 
         status: "Online",
         lastMessage: lastMsg ? lastMsg.content : "Connected! Say hello 👋",
         lastSenderId: lastMsg?.senderId,
-        time: lastMsg ? getTimeAgo(lastMsg.sentAt) : "Recently",
+        lastMessageAt: lastMsg ? lastMsg.sentAt.toISOString() : null,
         lastActiveTime,
         unread: lastMsg ? (!lastMsg.isRead && lastMsg.senderId !== userId) : false,
         isActive: r.isActive,
-        createdAt: r.createdAt,
+        createdAt: r.createdAt.toISOString(),
         user1: { id: r.user1Id, name: r.user1?.anonymousUsername },
         user2: { id: r.user2Id, name: r.user2?.anonymousUsername },
       };
@@ -53,24 +60,13 @@ chatRoomRouter.get("/", authenticateJwt, async (req: Request, res: Response) => 
 
     return res.json(mapped);
   } catch (err: any) {
-    console.error("Get chat rooms error:", err);
+    logSafeError("chatroom_list", req.requestId, err);
     return res.json([]);
   }
 });
 
-function getTimeAgo(date: Date | string) {
-  const d = new Date(date);
-  const now = new Date();
-  const diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
-  if (diffSec < 60) return "Just now";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  if (diffSec < 172800) return "Yesterday";
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
 // GET /api/chatroom/:id
-chatRoomRouter.get("/:id", authenticateJwt, async (req: Request, res: Response) => {
+chatRoomRouter.get("/:id", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
     const chatRoomId = String(req.params.id);
     const currentUserId = req.user!.id;
@@ -86,7 +82,10 @@ chatRoomRouter.get("/:id", authenticateJwt, async (req: Request, res: Response) 
 
     const room = await prisma.chatRoom.findUnique({
       where: { id: chatRoomId },
-      include: { user1: true, user2: true },
+      include: {
+        user1: { select: publicAuthorSelect },
+        user2: { select: publicAuthorSelect },
+      },
     });
 
     if (!room) return res.status(404).json({ error: "Room not found" });
@@ -106,16 +105,49 @@ chatRoomRouter.get("/:id", authenticateJwt, async (req: Request, res: Response) 
       user2: { id: room.user2Id, name: room.user2?.anonymousUsername },
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "chatroom_get", err);
   }
 });
 
+interface ChatCursor {
+  t: string;
+  id: string | null;
+}
+
+export function encodeChatCursor(msg: { sentAt: Date | string; id: string }): string {
+  const iso = msg.sentAt instanceof Date ? msg.sentAt.toISOString() : new Date(msg.sentAt).toISOString();
+  return Buffer.from(JSON.stringify({ t: iso, id: msg.id }), "utf8").toString("base64url");
+}
+
+function decodeChatCursor(raw: unknown): ChatCursor | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  // Try opaque base64url { t, id } first
+  try {
+    const parsed = JSON.parse(Buffer.from(trimmed, "base64url").toString("utf8"));
+    if (
+      parsed &&
+      typeof parsed.t === "string" &&
+      !Number.isNaN(Date.parse(parsed.t)) &&
+      typeof parsed.id === "string" &&
+      parsed.id.trim().length > 0
+    ) {
+      return { t: new Date(parsed.t).toISOString(), id: parsed.id };
+    }
+  } catch {}
+  // Fallback: plain ISO timestamp for backwards compatibility
+  const asDate = new Date(trimmed);
+  if (!Number.isNaN(asDate.getTime())) {
+    return { t: asDate.toISOString(), id: null };
+  }
+  return null;
+}
+
 // GET /api/chatroom/:id/messages
-chatRoomRouter.get("/:id/messages", authenticateJwt, async (req: Request, res: Response) => {
+chatRoomRouter.get("/:id/messages", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
     const chatRoomId = String(req.params.id);
     const currentUserId = req.user!.id;
-    const userRole = req.user?.role;
 
     const authResult = await getAuthorizedChatRoom(chatRoomId, req.user!, { allowInactiveRead: true });
     if (!authResult.ok) {
@@ -125,23 +157,95 @@ chatRoomRouter.get("/:id/messages", authenticateJwt, async (req: Request, res: R
       return res.status(403).json({ error: "Access forbidden. You are not a participant in this room." });
     }
 
-    const messages = await prisma.chatMessage.findMany({
-      where: { chatRoomId },
-      include: { sender: true },
-      orderBy: { sentAt: "asc" },
-      take: 100,
-    });
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+
+    const rawBefore = req.query.before !== undefined ? String(req.query.before).trim() : "";
+    const rawAfter = req.query.after !== undefined ? String(req.query.after).trim() : "";
+    if (rawBefore && rawAfter) {
+      return res.status(400).json({ error: "Provide only one of 'before' or 'after' cursors." });
+    }
+
+    let chronological: any[];
+    let hasMore: boolean;
+    let nextCursor: string | null = null;
+
+    if (rawAfter) {
+      const after = decodeChatCursor(rawAfter);
+      if (!after) {
+        return res.status(400).json({ error: "Invalid after cursor." });
+      }
+      const afterDate = new Date(after.t);
+      const where: any = after.id
+        ? {
+            chatRoomId,
+            OR: [
+              { sentAt: { gt: afterDate } },
+              { sentAt: afterDate, id: { gt: after.id } },
+            ],
+          }
+        : { chatRoomId, sentAt: { gt: afterDate } };
+
+      const rows = await prisma.chatMessage.findMany({
+        where,
+        include: { sender: { select: publicAuthorSelect } },
+        orderBy: [{ sentAt: "asc" }, { id: "asc" }],
+        take: limit + 1,
+      });
+
+      hasMore = rows.length > limit;
+      chronological = hasMore ? rows.slice(0, limit) : rows;
+      if (hasMore && chronological.length > 0) {
+        nextCursor = encodeChatCursor(chronological[chronological.length - 1]);
+      }
+    } else {
+      const where: any = { chatRoomId };
+      if (rawBefore) {
+        const before = decodeChatCursor(rawBefore);
+        if (!before) {
+          return res.status(400).json({ error: "Invalid before cursor." });
+        }
+        const beforeDate = new Date(before.t);
+        if (before.id) {
+          where.OR = [
+            { sentAt: { lt: beforeDate } },
+            { sentAt: beforeDate, id: { lt: before.id } },
+          ];
+        } else {
+          where.sentAt = { lt: beforeDate };
+        }
+      }
+
+      // Fetch newest first with limit + 1 and stable (sentAt, id) tie-breaker, then reverse to chronological order.
+      const rows = await prisma.chatMessage.findMany({
+        where,
+        include: { sender: { select: publicAuthorSelect } },
+        orderBy: [{ sentAt: "desc" }, { id: "desc" }],
+        take: limit + 1,
+      });
+
+      hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      chronological = [...pageRows].reverse();
+      if (hasMore && chronological.length > 0) {
+        nextCursor = encodeChatCursor(chronological[0]);
+      }
+    }
+
+    res.setHeader("X-Has-More", hasMore ? "true" : "false");
+    if (nextCursor) {
+      res.setHeader("X-Next-Cursor", nextCursor);
+    }
 
     return res.json(
-      messages.map((m: any) => ({
+      chronological.map((m: any) => ({
         id: m.id,
         senderId: m.senderId,
         sender: currentUserId && m.senderId === currentUserId ? "me" : "them",
         senderName: m.sender?.anonymousUsername || "Anonymous",
         content: m.content,
         text: m.content,
-        sentAt: m.sentAt,
-        time: new Date(m.sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        sentAt: new Date(m.sentAt).toISOString(),
         isRead: m.isRead,
       }))
     );
@@ -151,11 +255,13 @@ chatRoomRouter.get("/:id/messages", authenticateJwt, async (req: Request, res: R
 });
 
 // POST /api/chatroom/:id/messages
-chatRoomRouter.post("/:id/messages", authenticateJwt, async (req: Request, res: Response) => {
+chatRoomRouter.post("/:id/messages", authIpSafetyLimiter, authenticateJwt, requireVerified, chatMessageUserLimiter, async (req: Request, res: Response) => {
   try {
     const chatRoomId = String(req.params.id);
     const senderId = req.user!.id;
-    const { content } = req.body;
+    const parsed = parseBody(chatMessageSchema, req, res);
+    if (!parsed) return;
+    const content = parsed.content;
 
     const authResult = await getAuthorizedChatRoom(chatRoomId, req.user!);
     if (!authResult.ok) {
@@ -168,7 +274,10 @@ chatRoomRouter.post("/:id/messages", authenticateJwt, async (req: Request, res: 
       return res.status(403).json({ error: "Forbidden. You cannot send messages to this chat room." });
     }
 
-    const sender = await prisma.user.findUnique({ where: { id: senderId } });
+    const sender = await prisma.user.findUnique({
+      where: { id: senderId },
+      select: publicAuthorSelect,
+    });
     if (!sender) {
       return res.status(404).json({ error: "Sender account not found." });
     }
@@ -180,7 +289,7 @@ chatRoomRouter.post("/:id/messages", authenticateJwt, async (req: Request, res: 
         content: content || "",
         sentAt: new Date(),
       },
-      include: { sender: true },
+      include: { sender: { select: publicAuthorSelect } },
     });
 
     const payload = {
@@ -192,7 +301,6 @@ chatRoomRouter.post("/:id/messages", authenticateJwt, async (req: Request, res: 
       content: message.content,
       text: message.content,
       sentAt: message.sentAt.toISOString(),
-      time: new Date(message.sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
     // Broadcast to SignalR/WebSocket chat room
@@ -208,11 +316,9 @@ chatRoomRouter.post("/:id/messages", authenticateJwt, async (req: Request, res: 
       content: message.content,
       text: message.content,
       sentAt: message.sentAt.toISOString(),
-      time: new Date(message.sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     });
   } catch (err: any) {
-    console.error("Send message error:", err);
-    return res.status(500).json({ error: err.message || "Failed to send message." });
+    return sendServerError(res, "chatroom_send_message", err);
   }
 });
 

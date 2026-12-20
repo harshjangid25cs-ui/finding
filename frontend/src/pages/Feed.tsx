@@ -1,10 +1,13 @@
 import { Heart, MessageCircle, Search, X, User, Sparkles, Building2, Laptop, Check } from "lucide-react";
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { useConfessions, useAppStore } from "../store/AppContext";
+import { useConfessions, useAppStore, useUser } from "../store/AppContext";
 import { confessionService, interactionService, apiFetch } from "../services/apiClient";
 import { MEME_CAT_GIFS } from "../utils/memeCats";
 import { UserProfileModal } from "../components/UserProfileModal";
+import { VerificationPendingBanner } from "../components/VerificationPendingBanner";
+import { formatRelativeIst, formatFullIst, useNowTick } from "../utils/time";
+import { useSmartPoll } from "../hooks/useSmartPoll";
 
 // Helper to get a stable meme cat GIF for any author name
 function getAuthorCatAvatar(name: string): string {
@@ -20,79 +23,116 @@ function getAuthorCatAvatar(name: string): string {
 
 export function Feed() {
   const confessions = useConfessions();
+  const user = useUser();
   const { dispatch } = useAppStore();
+  const nowMs = useNowTick(60_000);
   const [filterCollege, setFilterCollege] = useState<string>("All Colleges");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [matchingUsers, setMatchingUsers] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [profileModalUser, setProfileModalUser] = useState<any>(null);
+  const confessionsRef = React.useRef(confessions);
+  confessionsRef.current = confessions;
 
-  // Fetch live confessions from backend
-  const fetchLiveFeed = (showLoader = false) => {
+  const mapConfessionItem = (item: any) => ({
+    id: String(item.id || item.Id || `c-${Math.random()}`),
+    author: item.author || item.authorMysteryName || item.secretName || "Anonymous",
+    createdAt: item.createdAt || new Date().toISOString(),
+    time: item.createdAt || item.time || "",
+    content: item.content || item.Content || "",
+    likes: item.likes ?? item.likesCount ?? 0,
+    likedByMe: Boolean(item.likedByMe),
+    isRequested: Boolean(item.isRequested),
+    isMine: Boolean(item.isMine),
+    type: item.type === "tagged" ? ("tagged" as const) : ("public" as const),
+    targetPerson: item.targetPerson || undefined,
+    targetCollege: item.targetCollege || undefined,
+    targetSemester: item.targetSemester || undefined,
+    authorCollege: item.authorCollege || item.collegeName || "Arya (MAIN), kukas",
+    authorBranch: item.authorBranch || item.branch || "CS",
+    authorYear: item.authorYear || item.yearSemester || "1",
+  });
+
+  // Fetch live confessions (first page); periodic refresh merges without resetting older pages or scroll
+  const fetchLiveFeed = (showLoader = false, resetPagination = false, signal?: AbortSignal) => {
     if (showLoader) setIsLoading(true);
 
-    confessionService
-      .getFeed(1, 50)
-      .then((res: any) => {
+    return confessionService
+      .getFeedWithMeta(30, null, !showLoader, signal)
+      .then(({ items, nextCursor: serverCursor, hasMore: serverHasMore }) => {
         setFeedError(null);
-        const rawList = Array.isArray(res)
-          ? res
-          : res && Array.isArray(res.items)
-          ? res.items
-          : res && Array.isArray(res.value)
-          ? res.value
-          : [];
+        const mappedFirstPage = items.map(mapConfessionItem);
+        const existing = confessionsRef.current;
 
-        if (Array.isArray(rawList)) {
+        if (resetPagination || existing.length === 0 || showLoader) {
+          dispatch({ type: "SET_CONFESSIONS", confessions: mappedFirstPage });
+          setNextCursor(serverCursor);
+          setHasMore(serverHasMore);
+        } else {
+          // Merge page 1 with already-loaded older pages: update existing in place, prepend new
+          const firstPageById = new Map(mappedFirstPage.map((c) => [c.id, c]));
+          const existingIds = new Set(existing.map((c) => c.id));
+          const brandNew = mappedFirstPage.filter((c) => !existingIds.has(c.id));
+          const updatedExisting = existing.map((c) => firstPageById.get(c.id) ?? c);
           dispatch({
             type: "SET_CONFESSIONS",
-            confessions: rawList.map((item: any) => ({
-              id: String(item.id || item.Id || `c-${Math.random()}`),
-              author: item.author || item.authorMysteryName || item.secretName || "Anonymous",
-              time:
-                item.time ||
-                (item.createdAt
-                  ? new Date(item.createdAt).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                    })
-                  : "Recently"),
-              content: item.content || item.Content || "",
-              likes: item.likes ?? item.likesCount ?? 0,
-              likedByMe: Boolean(item.likedByMe),
-              isRequested: Boolean(item.isRequested),
-              isMine: Boolean(item.isMine),
-              type: item.type === "tagged" ? ("tagged" as const) : ("public" as const),
-              targetPerson: item.targetPerson || undefined,
-              targetCollege: item.targetCollege || undefined,
-              targetSemester: item.targetSemester || undefined,
-              authorCollege: item.authorCollege || item.collegeName || "Arya (MAIN), kukas",
-              authorBranch: item.authorBranch || item.branch || "CS",
-              authorYear: item.authorYear || item.yearSemester || "1",
-            })),
+            confessions: [...brandNew, ...updatedExisting],
           });
         }
       })
-      .catch((err) => {
+      .catch((err: any) => {
+        if (err?.name === "AbortError") throw err;
+        const msg = String(err?.message || "");
+        if (msg.includes("401") || /unauthorized/i.test(msg)) {
+          setFeedError("Please sign in to view campus stories.");
+          throw err;
+        }
         console.warn("Live feed fetch notice:", err);
         setFeedError("Unable to connect to campus network. Tap to retry.");
+        throw err;
       })
       .finally(() => {
         setIsLoading(false);
       });
   };
 
-  useEffect(() => {
-    fetchLiveFeed(true);
-    const interval = setInterval(() => fetchLiveFeed(false), 3000);
-    window.addEventListener("focus", () => fetchLiveFeed(false));
+  const handleLoadMore = () => {
+    if (!hasMore || !nextCursor || isLoadingMore) return;
+    setIsLoadingMore(true);
+    confessionService
+      .getFeedWithMeta(30, nextCursor, true)
+      .then(({ items, nextCursor: serverCursor, hasMore: serverHasMore }) => {
+        const mapped = items.map(mapConfessionItem);
+        const existing = confessionsRef.current;
+        const existingIds = new Set(existing.map((c) => c.id));
+        const appended = mapped.filter((c) => !existingIds.has(c.id));
+        dispatch({ type: "SET_CONFESSIONS", confessions: [...existing, ...appended] });
+        setNextCursor(serverCursor);
+        setHasMore(serverHasMore);
+      })
+      .catch(() => {})
+      .finally(() => setIsLoadingMore(false));
+  };
 
+  useEffect(() => {
+    fetchLiveFeed(true, true).catch(() => {});
+    const onVerified = () => {
+      fetchLiveFeed(true, true).catch(() => {});
+    };
+    window.addEventListener("finding:verified", onVerified);
     return () => {
-      clearInterval(interval);
-      window.removeEventListener("focus", () => fetchLiveFeed(false));
+      window.removeEventListener("finding:verified", onVerified);
     };
   }, []);
+
+  // Smart fallback poll (45s ± 20% jitter, pauses when hidden, backoff on errors, aborts on unmount)
+  useSmartPoll((signal) => fetchLiveFeed(false, false, signal), 45_000, {
+    runImmediately: false,
+  });
 
   // Live user search via API
   useEffect(() => {
@@ -198,16 +238,16 @@ export function Feed() {
                 <User className="w-3.5 h-3.5 text-primary" /> Matching Students ({matchingUsers.length})
               </div>
               {matchingUsers.map((student) => {
-                const catAvatar = getAuthorCatAvatar(student.secretName || student.name);
+                const catAvatar = getAuthorCatAvatar(student.secretName || "Anon");
                 return (
                   <div
                     key={student.id}
                     onClick={() => {
                       setProfileModalUser({
-                        username: student.secretName || student.name,
+                        username: student.secretName || "Anon",
                         college: student.college,
                         branch: student.branch,
-                        year: student.yearSemester || "1",
+                        year: "1",
                       });
                       setMatchingUsers([]);
                     }}
@@ -224,7 +264,7 @@ export function Feed() {
                         )}
                       </div>
                       <p className="text-[10px] text-on-surface-variant truncate">
-                        {student.name} • {student.college} ({student.branch})
+                        {student.college} ({student.branch})
                       </p>
                     </div>
                   </div>
@@ -236,6 +276,11 @@ export function Feed() {
       </div>
 
       {/* ─── CONFESSIONS LIST ─── */}
+      {user && !user.isVerifiedBadge && (
+        <div className="mb-4">
+          <VerificationPendingBanner />
+        </div>
+      )}
       {feedError ? (
         <div className="text-center py-12 px-4 bg-rose-500/10 border border-rose-500/20 rounded-2xl space-y-3">
           <p className="text-sm font-bold text-rose-500">{feedError}</p>
@@ -270,6 +315,8 @@ export function Feed() {
               id={confession.id}
               author={confession.author}
               time={confession.time}
+              createdAt={confession.createdAt}
+              nowMs={nowMs}
               content={confession.content}
               likes={confession.likes}
               likedByMe={confession.likedByMe}
@@ -280,6 +327,18 @@ export function Feed() {
               onOpenProfile={(authorData) => setProfileModalUser(authorData)}
             />
           ))}
+          {hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={handleLoadMore}
+                disabled={isLoadingMore}
+                className="px-6 py-2.5 rounded-full text-xs font-bold uppercase tracking-wider bg-surface-container-high border border-outline-variant text-primary hover:bg-surface-container-highest transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isLoadingMore ? "Loading..." : "Load more"}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -304,6 +363,8 @@ interface ConfessionCardProps {
   id: string;
   author: string;
   time: string;
+  createdAt?: string;
+  nowMs?: number;
   content: string;
   likes: number;
   likedByMe: boolean;
@@ -318,6 +379,8 @@ function ConfessionCard({
   id,
   author,
   time,
+  createdAt,
+  nowMs,
   content,
   likes,
   likedByMe,
@@ -440,7 +503,12 @@ function ConfessionCard({
               </span>
             )}
           </div>
-          <span className="text-[10px] text-outline self-center">{time}</span>
+          <span
+            className="text-[10px] text-outline self-center"
+            title={formatFullIst(createdAt || time)}
+          >
+            {formatRelativeIst(createdAt || time, nowMs) || time}
+          </span>
         </div>
 
         <p className="text-sm text-on-surface-variant leading-relaxed pl-1">{content}</p>

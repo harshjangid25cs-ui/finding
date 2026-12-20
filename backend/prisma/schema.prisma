@@ -16,6 +16,7 @@ model User {
   realName          String?   @default("")
   studentIdNumber   String?   @default("")
   studentIdPhotoUrl String?   @db.Text
+  studentIdPhotoKey String?
   collegeName       String?   @default("")
   branch            String?   @default("")
   department        String?   @default("")
@@ -27,6 +28,7 @@ model User {
   dateOfBirth       DateTime?
   gender            String?   @default("Male")
   role              String    @default("User")
+  tokenVersion      Int       @default(0)
   isActive          Boolean   @default(true)
   isSetupComplete   Boolean   @default(false)
   isVerifiedBadge   Boolean   @default(false)
@@ -46,6 +48,9 @@ model User {
   reportsFiled         Report[]              @relation("Reporter")
   reportsReceived      Report[]              @relation("ReportedUser")
   verifications        StudentVerification[]
+
+  // Serves /api/discover and admin active-user list/stats sorted by createdAt
+  @@index([isActive, createdAt])
 }
 
 model Confession {
@@ -69,6 +74,13 @@ model Confession {
   comments     ConfessionComment[]
   interactions InteractionRequest[]
   reports      Report[]
+
+  // Serves GET /api/confession/feed filter + orderBy (isPinned desc, createdAt desc, id desc)
+  @@index([status, isApproved, isPinned, createdAt, id])
+  // Serves GET /api/confession/my and user cascade deletes
+  @@index([authorId, createdAt])
+  // Serves public vs tagged confession queries
+  @@index([type, createdAt])
 }
 
 model ConfessionLike {
@@ -80,6 +92,8 @@ model ConfessionLike {
   createdAt    DateTime   @default(now())
 
   @@unique([confessionId, userId])
+  // Serves user cascade deletes (confessionId is leading col of @@unique above)
+  @@index([userId])
 }
 
 model ConfessionComment {
@@ -90,6 +104,11 @@ model ConfessionComment {
   author       User       @relation(fields: [authorId], references: [id], onDelete: Cascade)
   content      String     @db.Text
   createdAt    DateTime   @default(now())
+
+  // Serves GET /api/confession/:id/comments sorted by createdAt
+  @@index([confessionId, createdAt])
+  // Serves user cascade deletes
+  @@index([authorId])
 }
 
 model InteractionRequest {
@@ -106,6 +125,12 @@ model InteractionRequest {
   createdAt      DateTime    @default(now())
 
   chatRoom       ChatRoom?
+
+  // Serves GET /api/interaction/my and feed active-request lookups
+  @@index([confessorId, createdAt])
+  @@index([targetUserId, createdAt])
+  // Serves confession access checks and cascade deletes
+  @@index([confessionId])
 }
 
 model ChatRoom {
@@ -120,6 +145,10 @@ model ChatRoom {
   createdAt            DateTime            @default(now())
 
   messages ChatMessage[]
+
+  // Serves GET /api/chatroom list for user1 and user2
+  @@index([user1Id, createdAt])
+  @@index([user2Id, createdAt])
 }
 
 model ChatMessage {
@@ -133,6 +162,11 @@ model ChatMessage {
   messageType String   @default("Text")
   isRead      Boolean  @default(false)
   sentAt      DateTime @default(now())
+
+  // Serves GET /api/chatroom/:id/messages and latest-message per room (sentAt desc)
+  @@index([chatRoomId, sentAt])
+  // Serves user cascade deletes
+  @@index([senderId])
 }
 
 model Notification {
@@ -145,6 +179,11 @@ model Notification {
   isRead    Boolean  @default(false)
   data      String?
   createdAt DateTime @default(now())
+
+  // Serves GET /api/notifications sorted by createdAt desc
+  @@index([userId, createdAt])
+  // Serves unread notification count and coalesced unread StoryLiked lookup
+  @@index([userId, isRead])
 }
 
 model Report {
@@ -159,18 +198,30 @@ model Report {
   status         String      @default("pending")
   details        String?     @db.Text
   createdAt      DateTime    @default(now())
+
+  // Serves admin stats (open pending reports) and reports list
+  @@index([status, createdAt])
+  // Serves confession cascade deletes
+  @@index([confessionId])
 }
 
 model StudentVerification {
   id                 String    @id @default(uuid())
   userId             String
   user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  studentIdPhotoUrl  String?   @db.Text
-  status             String    @default("Pending")
+  studentIdPhotoUrl       String?   @db.Text
+  studentIdPhotoKey       String?
+  studentIdPhotoDeletedAt DateTime?
+  status                  String    @default("Pending")
   adminNotes         String?   @db.Text
   submittedAt        DateTime  @default(now())
   reviewedAt         DateTime?
   reviewedByAdminId  String?
+
+  // Serves GET /api/verification/status latest record per user
+  @@index([userId, submittedAt])
+  // Serves admin pending queue and retention purge script
+  @@index([status, submittedAt])
 }
 
 model StaffAdmin {
@@ -192,9 +243,13 @@ model SystemSetting {
 
 model AuditLog {
   id        String   @id @default(uuid())
+  actorId   String?
   adminName String
   action    String
+  targetId  String?
   target    String
   type      String   @default("security")
   timestamp DateTime @default(now())
+
+  @@index([timestamp])
 }

@@ -38,6 +38,7 @@ export function ChoosePath() {
         id: createdId,
         author: user?.secretName || ("Anon-" + Math.floor(Math.random() * 9000 + 1000)),
         time: "Just now",
+        createdAt: new Date().toISOString(),
         content: "A story whisper meant for " + targetPerson,
         likes: 0,
         likedByMe: false,

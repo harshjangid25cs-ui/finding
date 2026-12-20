@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
+import { formatDateTimeIst, formatFullIst } from '../../utils/time';
 import { ConnectionRequest } from '../types/models';
 import { CheckCircle, XCircle, ShieldAlert, HeartHandshake, Trash2, Eye, MessageSquare, User, Clock, ArrowRight, Check, Ban } from 'lucide-react';
 
@@ -200,7 +201,7 @@ export default function Requests() {
 
                     <div className="flex items-center gap-2 text-xs text-gray-400 font-medium">
                       <Clock className="w-3.5 h-3.5" />
-                      {new Date(item.createdAt).toLocaleString()}
+                      <span title={formatFullIst(item.createdAt)}>{formatDateTimeIst(item.createdAt)}</span>
                     </div>
                   </div>
 
@@ -295,7 +296,7 @@ export default function Requests() {
 
                     <div className="flex items-center gap-2 text-xs text-gray-400 font-medium">
                       <Clock className="w-3.5 h-3.5" />
-                      {new Date(rep.timestamp).toLocaleString()}
+                      <span title={formatFullIst(rep.timestamp)}>{formatDateTimeIst(rep.timestamp)}</span>
                     </div>
                   </div>
 
@@ -398,7 +399,7 @@ export default function Requests() {
                 <div className="bg-white/60 p-4 rounded-2xl border space-y-2">
                   <p><strong>Reporter:</strong> {selectedItem.fromUser}</p>
                   <p><strong>Reason:</strong> {selectedItem.reason}</p>
-                  <p><strong>Date:</strong> {new Date(selectedItem.timestamp).toLocaleString()}</p>
+                  <p><strong>Date:</strong> {formatFullIst(selectedItem.timestamp)}</p>
                 </div>
 
                 <div className="flex gap-4 pt-4 border-t">

@@ -1,6 +1,7 @@
 import bcrypt from "bcryptjs";
 import { env } from "./config/env";
 import { prisma } from "./prisma";
+import { logSafeError } from "./utils/errorHandler";
 
 export async function seedDatabase() {
   try {
@@ -44,7 +45,7 @@ export async function seedDatabase() {
       );
     }
   } catch (err: any) {
-    console.warn("Database seed notice:", err.message);
+    logSafeError("seed_database", undefined, err);
   }
 }
 

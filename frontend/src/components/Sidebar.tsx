@@ -2,6 +2,7 @@ import { NavLink } from "react-router-dom";
 import { CircleDot, MessageSquareQuote, PlusSquare, BellRing, Settings } from "lucide-react";
 import { useUser, useConnectionRequests, useChats } from "../store/AppContext";
 import { Logo } from "./Logo";
+import { toSafeHttpsUrl } from "../utils/url";
 
 export function Sidebar() {
   const user = useUser();
@@ -21,7 +22,10 @@ export function Sidebar() {
       <div className="px-6 mb-8 flex items-center gap-4">
         <div className="w-12 h-12 rounded-full overflow-hidden flex-shrink-0 bg-surface-container-high border border-outline-variant neo-outset">
           <img
-            src={user?.avatarMemeGif || user?.avatarUrl || `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${user?.secretName || 'Student'}&backgroundColor=c0aede`}
+            src={toSafeHttpsUrl(
+              user?.avatarMemeGif || user?.avatarUrl,
+              `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(user?.secretName || 'Student')}&backgroundColor=c0aede`
+            )}
             alt="User Avatar"
             className="w-full h-full object-cover"
             onError={(e) => {

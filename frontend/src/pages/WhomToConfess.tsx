@@ -1,9 +1,13 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, ArrowRight, User, Building2, Grid, Phone, School, BookOpen } from "lucide-react";
+import { useUser } from "../store/AppContext";
+import { VerificationPendingBanner } from "../components/VerificationPendingBanner";
 
 export function WhomToConfess() {
   const navigate = useNavigate();
+  const user = useUser();
+  const isVerified = Boolean(user?.isVerifiedBadge);
   const [personName, setPersonName] = useState("");
   const [college, setCollege] = useState("");
   const [semester, setSemester] = useState("");
@@ -19,6 +23,10 @@ export function WhomToConfess() {
   };
 
   const handleContinue = () => {
+    if (!isVerified) {
+      showToast("Verify your student ID to send tagged confessions.");
+      return;
+    }
     if (!personName.trim()) {
       showToast("Please enter the person's name!");
       return;
@@ -58,7 +66,8 @@ export function WhomToConfess() {
 
           <button
             onClick={handleContinue}
-            className="text-primary font-bold text-xs uppercase tracking-wider hover:opacity-80 transition-opacity active:scale-95 px-2 cursor-pointer"
+            disabled={!isVerified}
+            className="text-primary font-bold text-xs uppercase tracking-wider hover:opacity-80 transition-opacity active:scale-95 px-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Continue
           </button>
@@ -66,6 +75,12 @@ export function WhomToConfess() {
 
         {/* Form Body */}
         <div className="p-6 space-y-4">
+          {!isVerified && (
+            <VerificationPendingBanner
+              compact
+              message="Verify your student ID before sending tagged confessions. Public stories are available now."
+            />
+          )}
           <p className="text-sm text-on-surface-variant text-center px-2">
             Provide details to help us notify them anonymously.
           </p>

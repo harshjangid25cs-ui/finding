@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
+import { formatDateTimeIst, formatFullIst } from '../../utils/time';
+import { useSmartPoll } from '../../hooks/useSmartPoll';
 import { CheckCircle2, XCircle, FileSearch, ShieldCheck, Eye, Clock, User, Building, Mail, ZoomIn, Check, X } from 'lucide-react';
 
 export default function Verifications() {
@@ -8,8 +10,47 @@ export default function Verifications() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedVerification, setSelectedVerification] = useState<any | null>(null);
+  const [modalPhotoUrl, setModalPhotoUrl] = useState<string | null>(null);
+  const [modalPhotoLoading, setModalPhotoLoading] = useState(false);
+  const [modalPhotoError, setModalPhotoError] = useState<string | null>(null);
+  const [photoRetried, setPhotoRetried] = useState(false);
   const [adminNotes, setAdminNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const loadPresignedPhoto = async (verificationId: string) => {
+    setModalPhotoLoading(true);
+    setModalPhotoError(null);
+    try {
+      const signed = await api.getVerificationPhotoUrl(verificationId);
+      if (signed?.url) {
+        setModalPhotoUrl(signed.url);
+      } else {
+        setModalPhotoUrl(null);
+        setModalPhotoError('Photo is unavailable or has expired.');
+      }
+    } catch (err: any) {
+      setModalPhotoUrl(null);
+      setModalPhotoError(err?.message || 'Failed to load ID photo preview.');
+    } finally {
+      setModalPhotoLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedVerification) {
+      setModalPhotoUrl(null);
+      setModalPhotoError(null);
+      setPhotoRetried(false);
+      return;
+    }
+    if (selectedVerification.hasIdPhoto) {
+      setPhotoRetried(false);
+      loadPresignedPhoto(selectedVerification.id);
+    } else {
+      setModalPhotoUrl(null);
+      setModalPhotoError(null);
+    }
+  }, [selectedVerification?.id]);
 
   const fetchVerifications = () => {
     setLoading(true);
@@ -21,18 +62,16 @@ export default function Verifications() {
 
   useEffect(() => {
     fetchVerifications();
-    const interval = setInterval(() => {
-      api.getPendingVerifications(activeTab)
-        .then(res => setVerifications(Array.isArray(res) ? res : []))
-        .catch(() => {});
-    }, 3000);
-    window.addEventListener("focus", fetchVerifications);
-
-    return () => {
-      clearInterval(interval);
-      window.removeEventListener("focus", fetchVerifications);
-    };
   }, [activeTab]);
+
+  useSmartPoll(
+    () =>
+      api.getPendingVerifications(activeTab).then(res => {
+        setVerifications(Array.isArray(res) ? res : []);
+      }),
+    30_000,
+    { runImmediately: false }
+  );
 
   const handleReview = async (id: string, status: 'Approved' | 'Rejected') => {
     setSubmitting(true);
@@ -128,17 +167,14 @@ export default function Verifications() {
                 className="bg-white/80 hover:bg-white transition-all p-6 rounded-2xl border border-white/80 shadow-sm flex flex-col justify-between gap-5"
               >
                 <div className="flex gap-5 items-start">
-                  {ver.studentIdPhotoUrl ? (
+                  {ver.hasIdPhoto ? (
                     <div
-                      className="w-36 h-28 rounded-2xl overflow-hidden border-2 border-purple-100 shadow-sm cursor-pointer group flex-shrink-0 bg-black/5 relative"
+                      className="w-36 h-28 rounded-2xl overflow-hidden border-2 border-purple-100 shadow-sm cursor-pointer group flex-shrink-0 bg-purple-50/60 relative flex flex-col items-center justify-center text-purple-900"
                       onClick={() => setSelectedVerification(ver)}
                     >
-                      <img
-                        src={ver.studentIdPhotoUrl}
-                        alt="Student ID Card"
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                      />
-                      <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition-opacity">
+                      <ShieldCheck className="w-8 h-8 mb-1 opacity-80" />
+                      <span className="text-[10px] font-bold uppercase tracking-wide">View ID Photo</span>
+                      <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition-opacity">
                         <ZoomIn className="w-6 h-6" />
                       </div>
                     </div>
@@ -175,7 +211,7 @@ export default function Verifications() {
 
                     <p className="text-[11px] text-gray-400 flex items-center gap-1">
                       <Clock className="w-3.5 h-3.5" />
-                      Submitted: {new Date(ver.submittedAt).toLocaleString()}
+                      Submitted: <span title={formatFullIst(ver.submittedAt)}>{formatDateTimeIst(ver.submittedAt)}</span>
                     </p>
                   </div>
                 </div>
@@ -235,17 +271,30 @@ export default function Verifications() {
               </button>
             </div>
 
-            {selectedVerification.studentIdPhotoUrl ? (
+            {modalPhotoLoading ? (
+              <div className="p-8 text-center text-gray-500 bg-gray-50 rounded-2xl text-xs font-semibold animate-pulse">
+                Loading temporary secure ID preview...
+              </div>
+            ) : modalPhotoUrl ? (
               <div className="rounded-2xl overflow-hidden border-2 border-purple-200 shadow-inner bg-black/10 p-3 flex justify-center items-center max-h-96">
                 <img
-                  src={selectedVerification.studentIdPhotoUrl}
+                  src={modalPhotoUrl}
                   alt="Student ID Card Full"
                   className="max-h-88 w-auto object-contain rounded-xl shadow-md"
+                  onError={() => {
+                    if (!photoRetried && selectedVerification?.id) {
+                      setPhotoRetried(true);
+                      loadPresignedPhoto(selectedVerification.id);
+                    } else {
+                      setModalPhotoUrl(null);
+                      setModalPhotoError('Temporary photo link expired. Reopen to refresh.');
+                    }
+                  }}
                 />
               </div>
             ) : (
-              <div className="p-8 text-center text-gray-400 bg-gray-50 rounded-2xl">
-                No ID card photo attached to this record.
+              <div className="p-8 text-center text-gray-400 bg-gray-50 rounded-2xl text-xs font-semibold">
+                {modalPhotoError || 'No ID card photo attached to this record.'}
               </div>
             )}
 

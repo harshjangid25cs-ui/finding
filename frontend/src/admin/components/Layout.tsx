@@ -6,29 +6,26 @@ import {
   LayoutDashboard, Users, MessageSquare, ShieldAlert,
   Settings, LogOut, MessageCircleHeart, UserCog, FileSearch, Clock
 } from 'lucide-react';
+import { formatClockIst } from '../../utils/time';
+import { useSmartPoll } from '../../hooks/useSmartPoll';
 
 export default function Layout() {
   const { logout, role, adminName, isSuperAdmin } = useAuth();
   const navigate = useNavigate();
   const [stats, setStats] = useState<any>(null);
-  const [currentTime, setCurrentTime] = useState<string>(new Date().toLocaleTimeString());
+  const [currentTime, setCurrentTime] = useState<string>(formatClockIst());
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setCurrentTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setCurrentTime(formatClockIst());
     }, 1000);
-
-    const loadCounts = () => {
-      api.getStats().then(s => setStats(s)).catch(() => {});
-    };
-    loadCounts();
-    const interval = setInterval(loadCounts, 5000);
-
-    return () => {
-      clearInterval(timer);
-      clearInterval(interval);
-    };
+    return () => clearInterval(timer);
   }, []);
+
+  useSmartPoll(
+    () => api.getStats().then(s => setStats(s)),
+    30_000
+  );
 
   const handleLogout = () => {
     logout();

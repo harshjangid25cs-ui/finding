@@ -13,6 +13,31 @@ export default function Users() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [selectedUser, setSelectedUser] = useState<UserProfile | null>(null);
+  const [drawerPhotoUrl, setDrawerPhotoUrl] = useState<string | null>(null);
+  const [drawerPhotoLoading, setDrawerPhotoLoading] = useState(false);
+  const [drawerPhotoRetried, setDrawerPhotoRetried] = useState(false);
+
+  const loadUserPhotoUrl = async (userId: string) => {
+    setDrawerPhotoLoading(true);
+    try {
+      const signed = await api.getUserPhotoUrl(userId);
+      setDrawerPhotoUrl(signed?.url || null);
+    } catch {
+      setDrawerPhotoUrl(null);
+    } finally {
+      setDrawerPhotoLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedUser || !selectedUser.hasIdPhoto) {
+      setDrawerPhotoUrl(null);
+      setDrawerPhotoRetried(false);
+      return;
+    }
+    setDrawerPhotoRetried(false);
+    loadUserPhotoUrl(selectedUser.id);
+  }, [selectedUser?.id, selectedUser?.hasIdPhoto]);
 
   // Modals & Edit States
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -81,8 +106,8 @@ export default function Users() {
       await api.deleteUser(id);
       setSelectedUser(null);
       fetchUsers();
-    } catch (err) {
-      alert('Failed to delete user');
+    } catch (err: any) {
+      alert(err?.message || 'Failed to delete user');
     }
   };
 
@@ -410,10 +435,32 @@ export default function Users() {
 
                 <div>
                   <h4 className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase mb-2">ID Verification Image</h4>
-                  {selectedUser.capturedIdImage ? (
-                    <div className="neo-inset p-2 rounded-xl bg-[var(--color-surface)]">
-                      <img src={selectedUser.capturedIdImage} alt="ID" className="w-full h-auto rounded-lg" />
-                    </div>
+                  {selectedUser.hasIdPhoto ? (
+                    drawerPhotoLoading ? (
+                      <div className="p-3 bg-[var(--color-surface-container)] rounded-xl text-center text-xs text-[var(--color-on-surface-variant)] font-medium animate-pulse">
+                        Loading secure preview...
+                      </div>
+                    ) : drawerPhotoUrl ? (
+                      <div className="neo-inset p-2 rounded-xl bg-[var(--color-surface)]">
+                        <img
+                          src={drawerPhotoUrl}
+                          alt="ID"
+                          className="w-full h-auto rounded-lg"
+                          onError={() => {
+                            if (!drawerPhotoRetried) {
+                              setDrawerPhotoRetried(true);
+                              loadUserPhotoUrl(selectedUser.id);
+                            } else {
+                              setDrawerPhotoUrl(null);
+                            }
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <div className="p-3 bg-[var(--color-surface-container)] rounded-xl text-center text-xs text-[var(--color-on-surface-variant)] font-medium">
+                        ID photo unavailable or link expired.
+                      </div>
+                    )
                   ) : (
                     <div className="p-3 bg-[var(--color-surface-container)] rounded-xl text-center text-xs text-[var(--color-on-surface-variant)] font-medium">
                       No ID card document uploaded.

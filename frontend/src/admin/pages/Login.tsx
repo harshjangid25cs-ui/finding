@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth, AdminRole } from '../store/AuthContext';
 import { Shield, Eye, EyeOff, Lock, User } from 'lucide-react';
 import { api } from '../services/api';
+import { TurnstileWidget } from '../../components/TurnstileWidget';
 
 export default function Login() {
   const navigate = useNavigate();
@@ -12,6 +13,10 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileReset, setTurnstileReset] = useState(0);
+  const [contactPref, setContactPref] = useState('');
+  const handleTurnstileToken = useCallback((token: string) => setTurnstileToken(token), []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -19,17 +24,24 @@ export default function Login() {
     setLoading(true);
 
     try {
-      const data = await api.login(username.trim(), password);
+      const data = await api.login(
+        username.trim(),
+        password,
+        turnstileToken || undefined,
+        { contact_pref_x1: contactPref }
+      );
       const token = data.token || data.accessToken;
       if (!token) {
         throw new Error('Authentication response missing token');
       }
       const role: AdminRole = data.user?.role === 'Super Admin' ? 'Super Admin' : 'Admin';
       const name = data.user?.name || 'Admin';
+      const email = typeof data.user?.email === 'string' ? data.user.email : '';
 
-      login(token, role, name);
+      login(token, role, name, email);
       navigate('/admin');
     } catch (err: any) {
+      setTurnstileReset((n) => n + 1);
       setError(err.message || 'Invalid admin credentials');
     } finally {
       setLoading(false);
@@ -61,6 +73,17 @@ export default function Login() {
         {/* Card */}
         <div className="neo-outset p-8 rounded-3xl">
           <form onSubmit={handleLogin} className="space-y-5">
+            {/* Honeypot field: hidden from real users; bots that fill it are rejected server-side */}
+            <input
+              type="text"
+              name="contact_pref_x1"
+              value={contactPref}
+              onChange={e => setContactPref(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              style={{ position: 'absolute', left: '-9999px', opacity: 0, pointerEvents: 'none' }}
+            />
             <div>
               <label className="block text-xs font-bold text-[var(--color-on-surface-variant)] uppercase tracking-widest mb-1.5">
                 Username / Email
@@ -101,6 +124,8 @@ export default function Login() {
                 </button>
               </div>
             </div>
+
+            <TurnstileWidget onToken={handleTurnstileToken} resetSignal={turnstileReset} />
 
             {error && (
               <div className="bg-[var(--color-error-container)] text-[var(--color-on-error-container)] text-sm px-4 py-3 rounded-xl">

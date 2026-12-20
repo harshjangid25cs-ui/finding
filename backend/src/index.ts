@@ -1,10 +1,22 @@
 import { env } from "./config/env";
+import crypto from "node:crypto";
 import express, { Request, Response } from "express";
 import http from "http";
 import cors from "cors";
+import helmet from "helmet";
 import path from "path";
-import { setupChatHub } from "./websocket/chatHub";
-import { authenticateJwt, extractJwtToken, verifyJwtToken, AuthenticatedUser } from "./middleware/auth";
+import { setupChatHub, closeChatHub } from "./websocket/chatHub";
+import { requestIdMiddleware, finalErrorHandler, logSafeError } from "./utils/errorHandler";
+import {
+  authenticateJwt,
+  extractJwtToken,
+  verifyJwtToken,
+  AuthenticatedUser,
+  isAdminRole,
+  VERIFICATION_REQUIRED_PAYLOAD,
+} from "./middleware/auth";
+import { createCorsOptions, isAllowedOrigin } from "./utils/cors";
+import { ID_UPLOAD_JSON_LIMIT } from "./utils/idPhoto";
 import { authRouter } from "./routes/auth.routes";
 import { confessionRouter } from "./routes/confession.routes";
 import { interactionRouter } from "./routes/interaction.routes";
@@ -13,37 +25,63 @@ import { adminRouter } from "./routes/admin.routes";
 import { verificationRouter } from "./routes/verification.routes";
 import { profileRouter } from "./routes/profile.routes";
 import { notificationRouter } from "./routes/notification.routes";
+import { discoverRouter } from "./routes/discover.routes";
 import { prisma } from "./prisma";
 
 const app = express();
 const server = http.createServer(app);
 
-// CORS configuration (allow all origins, headers, credentials)
+// Trust configured proxy hop count (Render proxy: default 1 in production, 0 in dev)
+app.set("trust proxy", env.TRUST_PROXY_HOPS);
+
+// Explicitly disable X-Powered-By and apply security headers
+app.disable("x-powered-by");
 app.use(
-  cors({
-    origin: (origin, callback) => callback(null, true),
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: [
-      "Content-Type",
-      "Authorization",
-      "x-admin-auth",
-      "x-requested-with",
-      "x-signalr-user-agent",
-      "dnt",
-      "sec-ch-ua",
-      "sec-ch-ua-mobile",
-      "sec-ch-ua-platform",
-      "accept",
-      "origin",
-      "referer",
-    ],
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    referrerPolicy: { policy: "no-referrer" },
+  })
+);
+app.use(
+  "/api",
+  helmet.contentSecurityPolicy({
+    directives: {
+      defaultSrc: ["'none'"],
+      frameAncestors: ["'none'"],
+    },
   })
 );
 
-// Large payload limits for ID photo and base64 uploads
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+// Attach random X-Request-Id header per request for safe log correlation
+app.use(requestIdMiddleware);
+
+// Strict CORS allowlist (no wildcard, credentials: false)
+app.use((req: Request, res: Response, next) => {
+  const origin = req.headers.origin;
+  if (typeof origin === "string" && !isAllowedOrigin(origin)) {
+    return res.status(403).json({ error: "Origin not allowed by CORS policy." });
+  }
+  return next();
+});
+app.use(cors(createCorsOptions()));
+
+// Dedicated 6 MB JSON parser ONLY for ID photo upload routes (3.5 MB decoded ≈ 4.7 MB base64)
+const idUploadJsonParser = express.json({ limit: ID_UPLOAD_JSON_LIMIT });
+app.post("/api/auth/upload-id", idUploadJsonParser);
+app.post("/api/verification/upload", idUploadJsonParser);
+
+// Tight global payload limits for all other routes
+app.use(express.json({ limit: "100kb" }));
+app.use(express.urlencoded({ extended: true, limit: "100kb" }));
+
+// Clean JSON response for oversized payloads
+app.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+  if (err?.type === "entity.too.large" || err?.status === 413) {
+    return res.status(413).json({ error: "Request payload too large." });
+  }
+  return next(err);
+});
 
 // SignalR HTTP Negotiation Endpoint (supports POST & GET)
 app.all("/hubs/chat/negotiate", authenticateJwt, async (req: Request, res: Response) => {
@@ -54,16 +92,19 @@ app.all("/hubs/chat/negotiate", authenticateJwt, async (req: Request, res: Respo
     }
     const dbUser = await prisma.user.findUnique({
       where: { id: userId },
-      select: { id: true, isActive: true },
+      select: { id: true, isActive: true, role: true, isVerifiedBadge: true },
     });
     if (!dbUser || !dbUser.isActive) {
       return res.status(403).json({ error: "Forbidden. Account is inactive." });
     }
+    if (!isAdminRole(dbUser.role) && !dbUser.isVerifiedBadge) {
+      return res.status(403).json(VERIFICATION_REQUIRED_PAYLOAD);
+    }
 
     return res.json({
       negotiateVersion: 1,
-      connectionId: "conn_" + Math.random().toString(36).substring(2, 10),
-      connectionToken: "tok_" + Math.random().toString(36).substring(2, 10),
+      connectionId: "conn_" + crypto.randomBytes(12).toString("base64url"),
+      connectionToken: "tok_" + crypto.randomBytes(12).toString("base64url"),
       availableTransports: [
         {
           transport: "WebSockets",
@@ -92,6 +133,12 @@ server.on("upgrade", async (request, socket, head) => {
 
   const pathname = url.pathname;
   if (pathname === "/hubs/chat" || pathname.startsWith("/hubs/chat/")) {
+    const originHeader = request.headers.origin;
+    if (typeof originHeader === "string" && !isAllowedOrigin(originHeader)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const token = extractJwtToken(
       request.headers.authorization,
       url.searchParams.get("access_token")
@@ -123,6 +170,8 @@ server.on("upgrade", async (request, socket, head) => {
       role: string;
       anonymousUsername: string;
       email: string;
+      tokenVersion: number;
+      isVerifiedBadge: boolean;
     } | null;
     try {
       dbUser = await prisma.user.findUnique({
@@ -133,6 +182,8 @@ server.on("upgrade", async (request, socket, head) => {
           role: true,
           anonymousUsername: true,
           email: true,
+          tokenVersion: true,
+          isVerifiedBadge: true,
         },
       });
     } catch {
@@ -147,11 +198,26 @@ server.on("upgrade", async (request, socket, head) => {
       return;
     }
 
+    const dbTokenVersion = dbUser.tokenVersion ?? 0;
+    if ((user.tokenVersion ?? 0) !== dbTokenVersion) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if (!isAdminRole(dbUser.role) && !dbUser.isVerifiedBadge) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
     const verifiedUser: AuthenticatedUser = {
       id: dbUser.id,
       email: dbUser.email,
       mysteryName: dbUser.anonymousUsername,
       role: dbUser.role,
+      tokenVersion: dbTokenVersion,
+      isVerified: Boolean(dbUser.isVerifiedBadge),
     };
 
     wss.handleUpgrade(request, socket, head, (ws) => {
@@ -171,51 +237,19 @@ app.use("/api/admin", adminRouter);
 app.use("/api/verification", verificationRouter);
 app.use("/api/profile", profileRouter);
 app.use("/api/notifications", notificationRouter);
-
-// GET /api/discover — Student discovery & suggestions endpoint
-app.get("/api/discover", async (req: Request, res: Response) => {
-  try {
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const pageSize = Math.min(50, Math.max(1, Number(req.query.pageSize) || 10));
-    const skip = (page - 1) * pageSize;
-
-    const users = await prisma.user.findMany({
-      where: { isActive: true },
-      take: pageSize,
-      skip,
-      orderBy: { createdAt: "desc" },
-    });
-
-    const items = users.map((u) => {
-      let interests = ["Campus Life", "Music", "Coding", "Gaming"];
-      if (u.bio && u.bio.includes(",")) {
-        interests = u.bio.split(",").map((s) => s.trim()).filter(Boolean);
-      } else if (u.bio && u.bio.trim()) {
-        interests = [u.bio.trim()];
-      }
-
-      return {
-        id: u.id,
-        mysteryName: u.anonymousUsername,
-        realName: u.realName,
-        college: u.collegeName || "Campus",
-        branch: u.branch || "Student",
-        yearSemester: u.yearSemester || "1",
-        capturedIdImage: u.studentIdPhotoUrl || null,
-        isVerifiedBadge: u.isVerifiedBadge,
-        interests,
-      };
-    });
-
-    return res.json({ items, page, pageSize, total: items.length });
-  } catch (err: any) {
-    return res.json({ items: [], page: 1, pageSize: 10, total: 0 });
-  }
-});
+app.use("/api/discover", discoverRouter);
 
 // Health check
 app.get("/api/health", (req: Request, res: Response) => {
   res.json({ status: "healthy", timestamp: new Date().toISOString(), runtime: "Node.js + Express + Prisma (100% Free Campus Platform)" });
+});
+
+// JSON 404 for every HTTP method on unknown /api and /hubs routes
+app.all("/api/*", (_req: Request, res: Response) => {
+  return res.status(404).json({ error: "Endpoint not found" });
+});
+app.all("/hubs/*", (_req: Request, res: Response) => {
+  return res.status(404).json({ error: "Endpoint not found" });
 });
 
 // Serve frontend production build if available
@@ -235,6 +269,9 @@ app.get("*", (req: Request, res: Response) => {
   }
 });
 
+// Final Express error handler (never leaks stack traces or internal error messages)
+app.use(finalErrorHandler);
+
 import { seedDatabase } from "./seed";
 
 const PORT = env.PORT;
@@ -247,5 +284,45 @@ server.listen(Number(PORT), "0.0.0.0", async () => {
   console.log(`====================================================`);
 
   await seedDatabase();
+});
+
+let isShuttingDown = false;
+async function gracefulShutdown(signal: string, exitCode = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`Received ${signal}; shutting down gracefully.`);
+
+  const forceTimer = setTimeout(() => {
+    console.error("Graceful shutdown timed out; forcing exit.");
+    process.exit(1);
+  }, 10_000);
+  forceTimer.unref?.();
+
+  try {
+    await closeChatHub();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    await prisma.$disconnect();
+  } catch (err) {
+    logSafeError("graceful_shutdown", undefined, err);
+  } finally {
+    clearTimeout(forceTimer);
+    process.exit(exitCode);
+  }
+}
+
+process.on("SIGTERM", () => {
+  void gracefulShutdown("SIGTERM", 0);
+});
+process.on("SIGINT", () => {
+  void gracefulShutdown("SIGINT", 0);
+});
+process.on("unhandledRejection", (reason) => {
+  logSafeError("unhandled_rejection", undefined, reason);
+});
+process.on("uncaughtException", (err) => {
+  logSafeError("uncaught_exception", undefined, err);
+  void gracefulShutdown("uncaughtException", 1);
 });
 

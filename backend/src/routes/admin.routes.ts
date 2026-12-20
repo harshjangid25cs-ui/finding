@@ -3,8 +3,103 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { prisma } from "../prisma";
 import jwt from "jsonwebtoken";
-import { JWT_SECRET } from "../middleware/auth";
+import { JWT_SECRET, requireAdmin } from "../middleware/auth";
+import { env } from "../config/env";
+import { getClientIpDiagnostics } from "../utils/clientIp";
+import {
+  adminLoginIpLimiter,
+  adminLoginEmailIpLimiter,
+  adminLoginEmailLimiter,
+  adminTurnstileFallbackIpLimiter,
+  adminTurnstileFallbackEmailIpLimiter,
+} from "../middleware/rateLimiters";
+import { requireTurnstile, honeypotCheck } from "../services/turnstile";
+
+const adminTurnstileFallbackLimiters = [
+  adminTurnstileFallbackIpLimiter,
+  adminTurnstileFallbackEmailIpLimiter,
+];
+import { idPhotoStorage } from "../services/idPhotoStorage";
 import { invalidateRoom, disconnectUserSockets } from "../websocket/chatHub";
+import { invalidateAuthUser } from "../services/authUserCache";
+import { recordAuditLog, getRecentAuditLogs } from "../services/auditLog";
+import {
+  adminChatParticipantSelect,
+  adminUserSelect,
+  publicAuthorSelect,
+} from "../db/userSelects";
+import { sendServerError } from "../utils/errorHandler";
+import {
+  parseBody,
+  adminLoginSchema,
+  adminUpdateUserSchema,
+  adminCreateUserSchema,
+  adminUserStatusSchema,
+  adminPromoteSchema,
+  adminVerificationPatchSchema,
+  adminVerificationReviewSchema,
+  adminModerateConfessionSchema,
+  adminPostConfessionSchema,
+  adminChatMessageSchema,
+  adminChatStatusSchema,
+} from "../validation/schemas";
+
+function toAdminChatThreadDto(r: any) {
+  const u1Name = r.user1?.anonymousUsername || "User 1";
+  const u2Name = r.user2?.anonymousUsername || "User 2";
+  const name = `${u1Name} & ${u2Name}`;
+  const messages = Array.isArray(r.messages) ? r.messages : [];
+  const lastMsg = messages[messages.length - 1];
+  const messageCount =
+    typeof r._count?.messages === "number" ? r._count.messages : messages.length;
+
+  return {
+    id: r.id,
+    name,
+    letter: name.charAt(0).toUpperCase(),
+    status: r.isActive ? "active" : "frozen",
+    lastMessage: lastMsg ? lastMsg.content : "No messages yet",
+    messageCount,
+    time: lastMsg ? new Date(lastMsg.sentAt).toISOString() : new Date(r.createdAt).toISOString(),
+    unread: 0,
+    user1: r.user1
+      ? {
+          id: r.user1.id,
+          name: u1Name,
+          realName: r.user1.realName || "",
+          email: r.user1.email || "",
+          role: r.user1.role,
+          isActive: r.user1.isActive,
+          isVerifiedBadge: r.user1.isVerifiedBadge,
+        }
+      : { id: r.user1Id, name: u1Name },
+    user2: r.user2
+      ? {
+          id: r.user2.id,
+          name: u2Name,
+          realName: r.user2.realName || "",
+          email: r.user2.email || "",
+          role: r.user2.role,
+          isActive: r.user2.isActive,
+          isVerifiedBadge: r.user2.isVerifiedBadge,
+        }
+      : { id: r.user2Id, name: u2Name },
+    messages: messages.map((m: any) => {
+      const isUser1 = m.senderId === r.user1Id;
+      const senderHandle = m.sender?.anonymousUsername || (isUser1 ? u1Name : u2Name);
+      return {
+        id: m.id,
+        senderId: m.senderId,
+        sender: isUser1 ? "me" : "them",
+        senderName: senderHandle,
+        senderRealName: m.sender?.realName || "",
+        senderEmail: m.sender?.email || "",
+        text: m.content,
+        time: new Date(m.sentAt).toISOString(),
+      };
+    }),
+  };
+}
 
 export const adminRouter = Router();
 
@@ -12,9 +107,11 @@ export const adminRouter = Router();
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString("hex"), 10);
 
 // POST /api/admin/auth/login
-adminRouter.post("/auth/login", async (req: Request, res: Response) => {
+adminRouter.post("/auth/login", adminLoginIpLimiter, adminLoginEmailIpLimiter, adminLoginEmailLimiter, honeypotCheck, requireTurnstile("fallback", undefined, adminTurnstileFallbackLimiters), async (req: Request, res: Response) => {
   try {
-    const { username, password, email } = req.body ?? {};
+    const parsed = parseBody(adminLoginSchema, req, res);
+    if (!parsed) return;
+    const { username, password, email } = parsed;
     const loginEmail = String(email || username || "").trim().toLowerCase();
     const pass = typeof password === "string" ? password : "";
 
@@ -40,6 +137,10 @@ adminRouter.post("/auth/login", async (req: Request, res: Response) => {
     }
 
     const adminUser = user!;
+    const tv =
+      typeof adminUser.tokenVersion === "number" && Number.isInteger(adminUser.tokenVersion)
+        ? adminUser.tokenVersion
+        : 0;
     const token = jwt.sign(
       {
         uid: adminUser.id,
@@ -47,9 +148,10 @@ adminRouter.post("/auth/login", async (req: Request, res: Response) => {
         role: adminUser.role,
         email: adminUser.email,
         mystery_name: adminUser.anonymousUsername,
+        tv,
       },
       JWT_SECRET,
-      { expiresIn: "30d" }
+      { algorithm: "HS256", expiresIn: "12h" }
     );
     return res.json({
       token,
@@ -62,80 +164,92 @@ adminRouter.post("/auth/login", async (req: Request, res: Response) => {
       },
     });
   } catch (err: any) {
-    console.error("Admin login error:", err?.message || err);
-    return res.status(500).json({ error: "Admin login failed." });
+    return sendServerError(res, "admin_login", err);
   }
 });
 
-// Admin Route Protection Middleware
+// Admin Route Protection Middleware (reuses requireAdmin -> token purpose check + DB isActive + fresh role)
 adminRouter.use((req: Request, res: Response, next) => {
   if (req.path === "/auth/login") return next();
+  return requireAdmin(req, res, next);
+});
 
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith("Bearer ") ? authHeader.substring(7) : (req.query.access_token as string);
-
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET) as any;
-      if (decoded.role === "Admin" || decoded.role === "Super Admin") {
-        req.user = {
-          id: decoded.uid || decoded.id || "admin",
-          email: decoded.email || "",
-          role: decoded.role,
-        };
-        return next();
-      }
-    } catch (_) {}
+// GET /api/admin/me — authoritative live admin identity & role (replaces localStorage trust)
+adminRouter.get("/me", async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized." });
+    }
+    const dbUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        realName: true,
+        anonymousUsername: true,
+        role: true,
+        email: true,
+        isActive: true,
+      },
+    });
+    if (!dbUser || !dbUser.isActive || (dbUser.role !== "Admin" && dbUser.role !== "Super Admin")) {
+      return res.status(403).json({ error: "Forbidden. Admin access required." });
+    }
+    return res.json({
+      id: dbUser.id,
+      name: dbUser.realName || dbUser.anonymousUsername || "Admin",
+      role: dbUser.role,
+      email: dbUser.email,
+    });
+  } catch (err: any) {
+    return sendServerError(res, "admin_me", err);
   }
+});
 
-  // Allow read-only public status overview for dashboard health check if needed
-  if (req.method === "GET" && (req.path === "/stats" || req.path === "/stats/overview" || req.path === "/activity-log")) {
-    return next();
+// GET /api/admin/debug/client-ip (disabled unless ENABLE_DEBUG_ENDPOINTS=true)
+adminRouter.get("/debug/client-ip", (req: Request, res: Response) => {
+  if (!env.ENABLE_DEBUG_ENDPOINTS) {
+    return res.status(404).json({ error: "Not found" });
   }
-
-  return res.status(403).json({ error: "Forbidden. Admin authorization required." });
+  return res.json(getClientIpDiagnostics(req));
 });
 
 // GET /api/admin/stats & /api/admin/stats/overview
-const handleGetStats = async (req: Request, res: Response) => {
+const handleGetStats = async (_req: Request, res: Response) => {
   try {
-    const [totalUsers, totalConfessions, openReports, pendingVerifications, bannedUsers] = await Promise.all([
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+
+    const [
+      totalUsers,
+      totalConfessions,
+      openReports,
+      pendingVerifications,
+      bannedUsers,
+      activeAdmins,
+      confessionsToday,
+    ] = await Promise.all([
       prisma.user.count(),
       prisma.confession.count(),
       prisma.report.count({ where: { status: "pending" } }),
       prisma.studentVerification.count({ where: { status: "Pending" } }),
       prisma.user.count({ where: { isActive: false } }),
+      prisma.user.count({ where: { isActive: true, role: { in: ["Admin", "Super Admin"] } } }),
+      prisma.confession.count({ where: { createdAt: { gte: today } } }),
     ]);
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const confessionsToday = await prisma.confession.count({
-      where: { createdAt: { gte: today } },
-    });
-
     return res.json({
-      totalUsers: Math.max(totalUsers, 1),
+      totalUsers,
       totalConfessions,
       openReports,
       pendingVerifications,
       confessionsToday,
       bannedUsers,
-      systemHealth: "Nominal (100%)",
-      activeAdmins: 1,
-      maintenanceMode: false,
+      activeAdmins,
+      dbStatus: "ok",
     });
   } catch (err: any) {
-    return res.json({
-      totalUsers: 1,
-      totalConfessions: 0,
-      openReports: 0,
-      pendingVerifications: 0,
-      confessionsToday: 0,
-      bannedUsers: 0,
-      systemHealth: "Nominal (100%)",
-      activeAdmins: 1,
-      maintenanceMode: false,
-    });
+    return sendServerError(res, "admin_stats", err);
   }
 };
 
@@ -162,6 +276,7 @@ adminRouter.get("/users", async (req: Request, res: Response) => {
 
     const users = await prisma.user.findMany({
       where,
+      select: adminUserSelect,
       orderBy: { createdAt: "desc" },
     });
 
@@ -177,8 +292,7 @@ adminRouter.get("/users", async (req: Request, res: Response) => {
       mobile: u.mobileNumber || "",
       email: u.email,
       dob: u.dateOfBirth ? u.dateOfBirth.toISOString().split("T")[0] : "2000-01-01",
-      capturedIdImage: u.studentIdPhotoUrl || null,
-      studentIdPhotoUrl: u.studentIdPhotoUrl || null,
+      hasIdPhoto: Boolean(u.studentIdPhotoKey),
       isSetupComplete: u.isSetupComplete,
       isVerifiedBadge: u.isVerifiedBadge,
       role: u.role,
@@ -186,7 +300,7 @@ adminRouter.get("/users", async (req: Request, res: Response) => {
 
     return res.json({ users: mapped, total: mapped.length });
   } catch (err: any) {
-    return res.json({ users: [], total: 0 });
+    return sendServerError(res, "admin_users", err);
   }
 });
 
@@ -194,6 +308,8 @@ adminRouter.get("/users", async (req: Request, res: Response) => {
 adminRouter.patch("/users/:id", async (req: Request, res: Response) => {
   try {
     const userId = String(req.params.id);
+    const parsed = parseBody(adminUpdateUserSchema, req, res);
+    if (!parsed) return;
     const {
       isVerifiedBadge,
       status,
@@ -205,7 +321,7 @@ adminRouter.patch("/users/:id", async (req: Request, res: Response) => {
       branch,
       semester,
       isActive,
-    } = req.body;
+    } = parsed;
 
     const dataToUpdate: any = {};
     if (typeof isVerifiedBadge === "boolean") {
@@ -221,6 +337,9 @@ adminRouter.patch("/users/:id", async (req: Request, res: Response) => {
         dataToUpdate.isActive = false;
       }
     }
+    if (dataToUpdate.isActive === false) {
+      dataToUpdate.tokenVersion = { increment: 1 };
+    }
     if (name !== undefined) dataToUpdate.realName = name;
     if (secretName !== undefined) dataToUpdate.anonymousUsername = secretName;
     if (email !== undefined) dataToUpdate.email = email;
@@ -232,7 +351,9 @@ adminRouter.patch("/users/:id", async (req: Request, res: Response) => {
     const user = await prisma.user.update({
       where: { id: userId },
       data: dataToUpdate,
+      select: adminUserSelect,
     });
+    invalidateAuthUser(user.id);
 
     if (typeof dataToUpdate.isActive === "boolean") {
       disconnectUserSockets(user.id, "Account status updated");
@@ -265,8 +386,7 @@ adminRouter.patch("/users/:id", async (req: Request, res: Response) => {
       mobile: user.mobileNumber || "",
       email: user.email,
       dob: user.dateOfBirth ? user.dateOfBirth.toISOString().split("T")[0] : "2000-01-01",
-      capturedIdImage: user.studentIdPhotoUrl || null,
-      studentIdPhotoUrl: user.studentIdPhotoUrl || null,
+      hasIdPhoto: Boolean(user.studentIdPhotoKey),
       isSetupComplete: user.isSetupComplete,
       isVerifiedBadge: user.isVerifiedBadge,
       role: user.role,
@@ -274,21 +394,85 @@ adminRouter.patch("/users/:id", async (req: Request, res: Response) => {
 
     return res.json(mapped);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
-// DELETE /api/admin/users/:id
+// DELETE /api/admin/users/:id — deletes B2 objects FIRST; returns 502 and keeps DB rows if B2 delete fails
 adminRouter.delete("/users/:id", async (req: Request, res: Response) => {
   try {
     const userId = String(req.params.id);
+    if (userId === req.user!.id) {
+      return res.status(400).json({ error: "You cannot delete your own admin account." });
+    }
+
+    const [user, verifications] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, role: true, studentIdPhotoKey: true },
+      }),
+      prisma.studentVerification.findMany({
+        where: { userId },
+        select: { studentIdPhotoKey: true },
+      }),
+    ]);
+
+    if (!user) {
+      return res.status(404).json({ error: "User not found." });
+    }
+
+    if (user.role === "Super Admin") {
+      const superAdminCount = await prisma.user.count({
+        where: { role: "Super Admin" },
+      });
+      if (superAdminCount <= 1) {
+        return res.status(400).json({ error: "Cannot delete the last remaining Super Admin account." });
+      }
+    }
+
+    const keysToDelete = Array.from(
+      new Set(
+        [
+          user.studentIdPhotoKey,
+          ...verifications.map((v) => v.studentIdPhotoKey),
+        ].filter((k): k is string => Boolean(k))
+      )
+    );
+
+    if (keysToDelete.length > 0) {
+      if (!idPhotoStorage.isConfigured()) {
+        return res.status(502).json({
+          error: "Failed to delete stored ID photo. Account was not removed.",
+        });
+      }
+      for (const key of keysToDelete) {
+        try {
+          await idPhotoStorage.deletePhoto(key);
+        } catch {
+          return res.status(502).json({
+            error: "Failed to delete stored ID photo. Account was not removed.",
+          });
+        }
+      }
+    }
+
     await prisma.user.delete({
       where: { id: userId },
+      select: { id: true },
     });
+    invalidateAuthUser(userId);
     disconnectUserSockets(userId, "Account removed");
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: "user_deleted",
+      targetType: "user",
+      targetId: userId,
+      type: "user",
+    });
     return res.json({ success: true, id: userId });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+  } catch {
+    return res.status(500).json({ error: "Failed to delete user account." });
   }
 });
 
@@ -296,18 +480,29 @@ adminRouter.delete("/users/:id", async (req: Request, res: Response) => {
 adminRouter.patch("/users/:id/status", async (req: Request, res: Response) => {
   try {
     const userId = String(req.params.id);
-    const { status } = req.body;
+    const parsed = parseBody(adminUserStatusSchema, req, res);
+    if (!parsed) return;
+    const { status } = parsed;
     const isActive = status === "active" || status === "Approved" || status === "approved";
     const user = await prisma.user.update({
       where: { id: userId },
-      data: { isActive },
+      data: isActive ? { isActive } : { isActive, tokenVersion: { increment: 1 } },
     });
+    invalidateAuthUser(user.id);
     if (!user.isActive) {
       disconnectUserSockets(user.id, "Account deactivated");
     }
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: user.isActive ? "user_reactivated" : "user_deactivated",
+      targetType: "user",
+      targetId: user.id,
+      type: "user",
+    });
     return res.json({ id: user.id, status, isActive: user.isActive });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -315,15 +510,50 @@ adminRouter.patch("/users/:id/status", async (req: Request, res: Response) => {
 adminRouter.post("/users/:id/promote", async (req: Request, res: Response) => {
   try {
     const userId = String(req.params.id);
-    const { isAdmin } = req.body;
+    const parsed = parseBody(adminPromoteSchema, req, res);
+    if (!parsed) return;
+    const { isAdmin } = parsed;
+    if (!isAdmin && userId === req.user!.id) {
+      return res.status(400).json({ error: "You cannot demote your own admin account." });
+    }
+    if (!isAdmin) {
+      const target = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, role: true },
+      });
+      if (!target) {
+        return res.status(404).json({ error: "User not found." });
+      }
+      if (target.role === "Super Admin") {
+        const superAdminCount = await prisma.user.count({
+          where: { role: "Super Admin" },
+        });
+        if (superAdminCount <= 1) {
+          return res.status(400).json({ error: "Cannot demote the last remaining Super Admin account." });
+        }
+      }
+    }
     await prisma.user.update({
       where: { id: userId },
-      data: { role: isAdmin ? "Admin" : "User" },
+      data: {
+        role: isAdmin ? "Admin" : "User",
+        tokenVersion: { increment: 1 },
+      },
+      select: { id: true },
     });
+    invalidateAuthUser(userId);
     disconnectUserSockets(userId, "Account role updated");
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: isAdmin ? "user_promoted" : "user_demoted",
+      targetType: "user",
+      targetId: userId,
+      type: "security",
+    });
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -331,29 +561,6 @@ adminRouter.post("/users/:id/promote", async (req: Request, res: Response) => {
 const handleGetVerifications = async (req: Request, res: Response) => {
   try {
     const { status } = req.query;
-
-    // Auto-sync any users who uploaded an ID photo but don't have a verification record yet
-    const usersWithPhoto = await prisma.user.findMany({
-      where: {
-        studentIdPhotoUrl: { not: null },
-        verifications: { none: {} },
-      },
-    });
-
-    for (const u of usersWithPhoto) {
-      if (u.studentIdPhotoUrl) {
-        try {
-          await prisma.studentVerification.create({
-            data: {
-              userId: u.id,
-              studentIdPhotoUrl: u.studentIdPhotoUrl,
-              status: u.isVerifiedBadge ? "Approved" : "Pending",
-            },
-          });
-        } catch (_) {}
-      }
-    }
-
     const where: any = {};
     if (status && status !== "All") {
       where.status = String(status);
@@ -361,7 +568,7 @@ const handleGetVerifications = async (req: Request, res: Response) => {
 
     const records = await prisma.studentVerification.findMany({
       where,
-      include: { user: true },
+      include: { user: { select: adminUserSelect } },
       orderBy: { submittedAt: "desc" },
     });
 
@@ -374,7 +581,7 @@ const handleGetVerifications = async (req: Request, res: Response) => {
       college: r.user?.collegeName || "Campus",
       branch: r.user?.branch || "CS",
       semester: r.user?.yearSemester || "1",
-      studentIdPhotoUrl: r.studentIdPhotoUrl || r.user?.studentIdPhotoUrl || null,
+      hasIdPhoto: Boolean(r.studentIdPhotoKey || r.user?.studentIdPhotoKey),
       status: r.status,
       submittedAt: r.submittedAt.toISOString(),
       adminNotes: r.adminNotes || "",
@@ -382,18 +589,68 @@ const handleGetVerifications = async (req: Request, res: Response) => {
 
     return res.json(mapped);
   } catch (err: any) {
-    return res.json([]);
+    return sendServerError(res, "admin_verifications", err);
   }
 };
 
 adminRouter.get("/verifications", handleGetVerifications);
 adminRouter.get("/verifications/pending", handleGetVerifications);
 
+// GET /api/admin/verifications/:id/photo-url (admin-only, 5m presigned URL, no-store, never logged)
+adminRouter.get("/verifications/:id/photo-url", async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const verificationId = String(req.params.id);
+    const rec = await prisma.studentVerification.findUnique({
+      where: { id: verificationId },
+      select: {
+        studentIdPhotoKey: true,
+        user: { select: { studentIdPhotoKey: true } },
+      },
+    });
+    const key = rec?.studentIdPhotoKey || rec?.user?.studentIdPhotoKey || null;
+    if (!rec || !key) {
+      return res.status(404).json({ error: "ID photo not available." });
+    }
+    if (!idPhotoStorage.isConfigured()) {
+      return res.status(503).json({ error: "Object storage is temporarily unavailable." });
+    }
+    const signed = await idPhotoStorage.createAdminPresignedUrl(key);
+    return res.json(signed);
+  } catch {
+    return res.status(502).json({ error: "Failed to generate photo URL." });
+  }
+});
+
+// GET /api/admin/users/:id/photo-url (admin-only, 5m presigned URL, no-store, never logged)
+adminRouter.get("/users/:id/photo-url", async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const userId = String(req.params.id);
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { studentIdPhotoKey: true },
+    });
+    if (!user || !user.studentIdPhotoKey) {
+      return res.status(404).json({ error: "ID photo not available." });
+    }
+    if (!idPhotoStorage.isConfigured()) {
+      return res.status(503).json({ error: "Object storage is temporarily unavailable." });
+    }
+    const signed = await idPhotoStorage.createAdminPresignedUrl(user.studentIdPhotoKey);
+    return res.json(signed);
+  } catch {
+    return res.status(502).json({ error: "Failed to generate photo URL." });
+  }
+});
+
 // PATCH /api/admin/verifications/:id
 adminRouter.patch("/verifications/:id", async (req: Request, res: Response) => {
   try {
     const verificationId = String(req.params.id);
-    const { status, adminNotes } = req.body;
+    const parsed = parseBody(adminVerificationPatchSchema, req, res);
+    if (!parsed) return;
+    const { status, adminNotes } = parsed;
     const isApproved = status === "Approved" || status === "approved";
     const verification = await prisma.studentVerification.update({
       where: { id: verificationId },
@@ -402,26 +659,39 @@ adminRouter.patch("/verifications/:id", async (req: Request, res: Response) => {
         adminNotes: adminNotes || null,
         reviewedAt: new Date(),
       },
-      include: { user: true },
+      include: { user: { select: adminUserSelect } },
     });
 
     if (isApproved) {
       await prisma.user.update({
         where: { id: verification.userId },
         data: { isVerifiedBadge: true },
+        select: { id: true },
       });
+      invalidateAuthUser(verification.userId);
     }
+
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: isApproved ? "verification_approved" : "verification_rejected",
+      targetType: "verification",
+      targetId: verification.id,
+      type: "user",
+    });
 
     return res.json({ success: true, verification });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
 // POST /api/admin/verifications/review
 adminRouter.post("/verifications/review", async (req: Request, res: Response) => {
   try {
-    const { verificationId, status, adminNotes } = req.body;
+    const parsed = parseBody(adminVerificationReviewSchema, req, res);
+    if (!parsed) return;
+    const { verificationId, status, adminNotes } = parsed;
     const verification = await prisma.studentVerification.findUnique({
       where: { id: verificationId },
     });
@@ -442,34 +712,32 @@ adminRouter.post("/verifications/review", async (req: Request, res: Response) =>
         where: { id: verification.userId },
         data: { isVerifiedBadge: true },
       });
+      invalidateAuthUser(verification.userId);
     }
+
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: isApproved ? "verification_approved" : "verification_rejected",
+      targetType: "verification",
+      targetId: verificationId,
+      type: "user",
+    });
 
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
 // GET /api/admin/activity-log
-adminRouter.get("/activity-log", async (req: Request, res: Response) => {
-  return res.json([
-    {
-      id: "act-1",
-      adminName: "Super Admin",
-      action: "System Startup & Connected",
-      target: "Finding Backend API",
-      timestamp: new Date().toISOString(),
-      type: "security",
-    },
-    {
-      id: "act-2",
-      adminName: "Super Admin",
-      action: "Verified Database Connection",
-      target: "Prisma Engine",
-      timestamp: new Date(Date.now() - 3600000).toISOString(),
-      type: "user",
-    },
-  ]);
+adminRouter.get("/activity-log", async (_req: Request, res: Response) => {
+  try {
+    const logs = await getRecentAuditLogs(50);
+    return res.json(logs);
+  } catch (err: any) {
+    return sendServerError(res, "admin_activity_log", err);
+  }
 });
 
 // GET /api/admin/confessions
@@ -481,7 +749,10 @@ adminRouter.get("/confessions", async (req: Request, res: Response) => {
 
     const confessions = await prisma.confession.findMany({
       where,
-      include: { author: true, likes: true },
+      include: {
+        author: { select: publicAuthorSelect },
+        likes: { select: { userId: true } },
+      },
       orderBy: { createdAt: "desc" },
     });
 
@@ -502,7 +773,7 @@ adminRouter.get("/confessions", async (req: Request, res: Response) => {
 
     return res.json({ confessions: mapped, total: mapped.length });
   } catch (err: any) {
-    return res.json({ confessions: [], total: 0 });
+    return sendServerError(res, "admin_confessions", err);
   }
 });
 
@@ -510,14 +781,24 @@ adminRouter.get("/confessions", async (req: Request, res: Response) => {
 adminRouter.patch("/confessions/:id/moderate", async (req: Request, res: Response) => {
   try {
     const confId = String(req.params.id);
-    const { status } = req.body;
+    const parsed = parseBody(adminModerateConfessionSchema, req, res);
+    if (!parsed) return;
+    const { status } = parsed;
     const conf = await prisma.confession.update({
       where: { id: confId },
       data: { status },
     });
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: `confession_moderated_${status}`,
+      targetType: "confession",
+      targetId: conf.id,
+      type: "content",
+    });
     return res.json(conf);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -525,7 +806,9 @@ adminRouter.patch("/confessions/:id/moderate", async (req: Request, res: Respons
 adminRouter.get("/reports", async (req: Request, res: Response) => {
   try {
     const reports = await prisma.report.findMany({
-      include: { reporter: true },
+      include: {
+        reporter: { select: { id: true, anonymousUsername: true, avatarUrl: true } },
+      },
       orderBy: { createdAt: "desc" },
     });
     const mapped = reports.map((r) => ({
@@ -538,102 +821,59 @@ adminRouter.get("/reports", async (req: Request, res: Response) => {
     }));
     return res.json({ requests: mapped, total: mapped.length });
   } catch (err: any) {
-    return res.json({ requests: [], total: 0 });
+    return sendServerError(res, "admin_reports", err);
   }
 });
 
-// GET /api/admin/chats
+// GET /api/admin/chats — capped: returns latest message and message count per thread (not full history)
 adminRouter.get("/chats", async (req: Request, res: Response) => {
   try {
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
     const rooms = await prisma.chatRoom.findMany({
       include: {
-        user1: true,
-        user2: true,
+        user1: { select: adminChatParticipantSelect },
+        user2: { select: adminChatParticipantSelect },
+        _count: { select: { messages: true } },
         messages: {
-          include: { sender: true },
-          orderBy: { sentAt: "asc" },
+          include: { sender: { select: adminChatParticipantSelect } },
+          orderBy: { sentAt: "desc" },
+          take: 1,
         },
       },
       orderBy: { createdAt: "desc" },
+      take: limit,
     });
 
-    const threads = rooms.map((r) => {
-      const u1Name = r.user1?.anonymousUsername || "User 1";
-      const u2Name = r.user2?.anonymousUsername || "User 2";
-      const name = `${u1Name} & ${u2Name}`;
-      const lastMsg = r.messages[r.messages.length - 1];
-
-      return {
-        id: r.id,
-        name,
-        letter: name.charAt(0).toUpperCase(),
-        status: r.isActive ? "active" : "frozen",
-        lastMessage: lastMsg ? lastMsg.content : "No messages yet",
-        time: lastMsg ? lastMsg.sentAt.toISOString() : r.createdAt.toISOString(),
-        unread: 0,
-        user1: {
-          id: r.user1Id,
-          name: u1Name,
-          realName: r.user1?.realName || "",
-          email: r.user1?.email || "",
-        },
-        user2: {
-          id: r.user2Id,
-          name: u2Name,
-          realName: r.user2?.realName || "",
-          email: r.user2?.email || "",
-        },
-        messages: r.messages.map((m) => {
-          const isUser1 = m.senderId === r.user1Id;
-          const senderHandle = m.sender?.anonymousUsername || (isUser1 ? u1Name : u2Name);
-          const senderReal = m.sender?.realName || "";
-          return {
-            id: m.id,
-            senderId: m.senderId,
-            sender: isUser1 ? "me" : "them",
-            senderName: senderHandle,
-            senderRealName: senderReal,
-            senderEmail: m.sender?.email || "",
-            text: m.content,
-            time: m.sentAt.toISOString(),
-          };
-        }),
-      };
-    });
-
+    const threads = rooms.map(toAdminChatThreadDto);
     return res.json({ threads, total: threads.length });
   } catch (err: any) {
-    return res.json({ threads: [], total: 0 });
+    return sendServerError(res, "admin_chats", err);
   }
 });
 
-// GET & PATCH /api/admin/settings
-adminRouter.get("/settings", async (req: Request, res: Response) => {
-  return res.json({
-    maintenanceMode: false,
-    readOnlyMode: false,
-    allowRegistrations: true,
-    autoModSensitivity: "balanced",
-    postRateLimit: 5,
-    broadcastMessage: "Welcome to Finding Admin Control Center! All systems operational.",
-    broadcastActive: true,
-  });
+// GET & PATCH /api/admin/settings (not yet backed by persistent config)
+adminRouter.get("/settings", (_req: Request, res: Response) => {
+  return res.status(501).json({ error: "Not available yet" });
 });
 
-adminRouter.patch("/settings", async (req: Request, res: Response) => {
-  return res.json(req.body);
+adminRouter.patch("/settings", (_req: Request, res: Response) => {
+  return res.status(501).json({ error: "Not available yet" });
 });
 
 // POST /api/admin/users
 adminRouter.post("/users", async (req: Request, res: Response) => {
   try {
-    const { secretName, name, email, semester, mobile, gender, dob, isVerifiedBadge } = req.body;
+    const parsed = parseBody(adminCreateUserSchema, req, res);
+    if (!parsed) return;
+    const { secretName, name, email, semester, mobile, gender, dob, isVerifiedBadge } = parsed;
+    const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString("base64url"), 10);
     const user = await prisma.user.create({
       data: {
         anonymousUsername: secretName || `User_${Date.now().toString(36)}`,
         realName: name || "New User",
         email: email || `user_${Date.now()}@finding.app`,
-        passwordHash: "auto_hash",
+        passwordHash: randomPasswordHash,
         yearSemester: semester || "1",
         mobileNumber: mobile || "",
         gender: gender || "M",
@@ -656,36 +896,26 @@ adminRouter.post("/users", async (req: Request, res: Response) => {
       mobile: user.mobileNumber,
       email: user.email,
       dob: user.dateOfBirth?.toISOString().split("T")[0] || "2000-01-01",
-      capturedIdImage: null,
+      hasIdPhoto: false,
       isSetupComplete: true,
       isVerifiedBadge: user.isVerifiedBadge,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// DELETE /api/admin/users/:id
-adminRouter.delete("/users/:id", async (req: Request, res: Response) => {
-  try {
-    const userId = String(req.params.id);
-    await prisma.user.delete({ where: { id: userId } });
-    return res.json({ success: true });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
 // POST /api/admin/confessions/admin-post
 adminRouter.post("/confessions/admin-post", async (req: Request, res: Response) => {
   try {
-    const { content, type, targetPerson } = req.body;
-    let admin = await prisma.user.findFirst({ where: { role: "Admin" } });
-    if (!admin) admin = await prisma.user.findFirst();
+    const parsed = parseBody(adminPostConfessionSchema, req, res);
+    if (!parsed) return;
+    const { content, type, targetPerson } = parsed;
+    const authorId = req.user!.id;
 
     const conf = await prisma.confession.create({
       data: {
-        authorId: admin?.id || "admin",
+        authorId,
         content: content || "",
         type: type || "public",
         targetPerson: targetPerson || null,
@@ -710,7 +940,7 @@ adminRouter.post("/confessions/admin-post", async (req: Request, res: Response) 
       isPinned: true,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -719,9 +949,17 @@ adminRouter.delete("/confessions/:id", async (req: Request, res: Response) => {
   try {
     const confId = String(req.params.id);
     await prisma.confession.delete({ where: { id: confId } });
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: "confession_deleted",
+      targetType: "confession",
+      targetId: confId,
+      type: "content",
+    });
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -734,9 +972,17 @@ adminRouter.post("/confessions/purge", async (req: Request, res: Response) => {
     for (const c of hidden) {
       await prisma.confession.delete({ where: { id: c.id } });
     }
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: "confessions_purged",
+      targetType: "confession",
+      targetId: `count:${hidden.length}`,
+      type: "content",
+    });
     return res.json({ purgedCount: hidden.length });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -744,7 +990,11 @@ adminRouter.post("/confessions/purge", async (req: Request, res: Response) => {
 adminRouter.get("/interaction-requests", async (req: Request, res: Response) => {
   try {
     const requests = await prisma.interactionRequest.findMany({
-      include: { targetUser: true, confessor: true, confession: true },
+      include: {
+        targetUser: { select: publicAuthorSelect },
+        confessor: { select: publicAuthorSelect },
+        confession: { select: { content: true } },
+      },
       orderBy: { createdAt: "desc" },
     });
     const mapped = requests.map((r: any) => ({
@@ -757,7 +1007,7 @@ adminRouter.get("/interaction-requests", async (req: Request, res: Response) => 
     }));
     return res.json({ requests: mapped, total: mapped.length });
   } catch (err: any) {
-    return res.json({ requests: [], total: 0 });
+    return sendServerError(res, "admin_interaction_requests", err);
   }
 });
 
@@ -771,7 +1021,7 @@ adminRouter.post("/interaction-requests/:id/approve", async (req: Request, res: 
     });
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -785,7 +1035,7 @@ adminRouter.post("/interaction-requests/:id/decline", async (req: Request, res: 
     });
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -796,7 +1046,7 @@ adminRouter.delete("/interaction-requests/:id", async (req: Request, res: Respon
     await prisma.interactionRequest.delete({ where: { id } });
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -804,13 +1054,15 @@ adminRouter.delete("/interaction-requests/:id", async (req: Request, res: Respon
 adminRouter.post("/chats/:threadId/messages", async (req: Request, res: Response) => {
   try {
     const threadId = String(req.params.threadId);
-    const { text } = req.body;
-    let admin = await prisma.user.findFirst({ where: { role: "Admin" } });
+    const parsed = parseBody(adminChatMessageSchema, req, res);
+    if (!parsed) return;
+    const { text } = parsed;
+    const senderId = req.user!.id;
 
-    const msg = await prisma.chatMessage.create({
+    await prisma.chatMessage.create({
       data: {
         chatRoomId: threadId,
-        senderId: admin?.id || "admin",
+        senderId,
         content: `[ADMIN NOTICE]: ${text}`,
         sentAt: new Date(),
       },
@@ -818,12 +1070,23 @@ adminRouter.post("/chats/:threadId/messages", async (req: Request, res: Response
 
     const thread = await prisma.chatRoom.findUnique({
       where: { id: threadId },
-      include: { user1: true, user2: true, messages: true },
+      include: {
+        user1: { select: adminChatParticipantSelect },
+        user2: { select: adminChatParticipantSelect },
+        messages: {
+          include: { sender: { select: adminChatParticipantSelect } },
+          orderBy: { sentAt: "asc" },
+        },
+      },
     });
 
-    return res.json(thread);
+    if (!thread) {
+      return res.status(404).json({ error: "Chat room not found." });
+    }
+
+    return res.json(toAdminChatThreadDto(thread));
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
@@ -831,60 +1094,58 @@ adminRouter.post("/chats/:threadId/messages", async (req: Request, res: Response
 adminRouter.patch("/chats/:threadId/status", async (req: Request, res: Response) => {
   try {
     const threadId = String(req.params.threadId);
-    const { status } = req.body;
+    const parsed = parseBody(adminChatStatusSchema, req, res);
+    if (!parsed) return;
+    const { status } = parsed;
     const room = await prisma.chatRoom.update({
       where: { id: threadId },
       data: { isActive: status === "active" },
-      include: { user1: true, user2: true, messages: true },
+      include: {
+        user1: { select: adminChatParticipantSelect },
+        user2: { select: adminChatParticipantSelect },
+        messages: {
+          include: { sender: { select: adminChatParticipantSelect } },
+          orderBy: { sentAt: "asc" },
+        },
+      },
     });
     if (!room.isActive) {
       invalidateRoom(room.id);
     }
-    return res.json(room);
+    await recordAuditLog({
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      action: room.isActive ? "chat_unfrozen" : "chat_frozen",
+      targetType: "chat",
+      targetId: room.id,
+      type: "security",
+    });
+    return res.json(toAdminChatThreadDto(room));
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "admin_route", err);
   }
 });
 
-// POST /api/admin/staff
-adminRouter.post("/staff", async (req: Request, res: Response) => {
-  const { name, email, role, permissions } = req.body;
-  return res.json({
-    id: `adm-${Date.now()}`,
-    name: name || "Staff Moderator",
-    email: email || "staff@finding.app",
-    role: role || "Senior Moderator",
-    status: "active",
-    lastLogin: "Never",
-    permissions: permissions || ["users.view", "confessions.moderate"],
-  });
+// GET, POST & PATCH /api/admin/staff (not yet backed by separate RBAC store)
+adminRouter.get("/staff", (_req: Request, res: Response) => {
+  return res.status(501).json({ error: "Not available yet" });
 });
 
-// PATCH /api/admin/staff/:id/status
-adminRouter.patch("/staff/:id/status", async (req: Request, res: Response) => {
-  const { status } = req.body;
-  return res.json({ id: req.params.id, status });
+adminRouter.post("/staff", (_req: Request, res: Response) => {
+  return res.status(501).json({ error: "Not available yet" });
+});
+
+adminRouter.patch("/staff/:id/status", (_req: Request, res: Response) => {
+  return res.status(501).json({ error: "Not available yet" });
 });
 
 // GET /api/admin/audit-logs
-adminRouter.get("/audit-logs", async (req: Request, res: Response) => {
-  return res.json([
-    {
-      id: "log-1",
-      adminName: "Super Admin",
-      action: "System Startup",
-      target: "Node.js Express Prisma Engine",
-      timestamp: new Date().toISOString(),
-      type: "security",
-    },
-    {
-      id: "log-2",
-      adminName: "Super Admin",
-      action: "Database Synced",
-      target: "PostgreSQL / Supabase Schema",
-      timestamp: new Date(Date.now() - 3600000).toISOString(),
-      type: "user",
-    },
-  ]);
+adminRouter.get("/audit-logs", async (_req: Request, res: Response) => {
+  try {
+    const logs = await getRecentAuditLogs(50);
+    return res.json(logs);
+  } catch (err: any) {
+    return sendServerError(res, "admin_audit_logs", err);
+  }
 });
 

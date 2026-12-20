@@ -316,7 +316,28 @@ JWT_SECRET=<your-jwt-secret-min-32-chars>
 DATABASE_URL="postgresql://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=require"
 ADMIN_SEED_EMAIL=admin@example.com
 ADMIN_SEED_PASSWORD=<your-strong-admin-password-min-12-chars>
+TRUST_PROXY_HOPS=1
+FRONTEND_ORIGINS=https://your-app.vercel.app
+TURNSTILE_SECRET_KEY=<your-cloudflare-turnstile-secret-key>
+# Temporary only: disable (false) immediately after verifying TRUST_PROXY_HOPS
+ENABLE_DEBUG_ENDPOINTS=false
+BREVO_API_KEY=<your-brevo-api-key>
+MAILJET_API_KEY=<optional-mailjet-api-key>
+MAILJET_API_SECRET=<optional-mailjet-api-secret>
+EMAIL_FROM=no-reply@example.com
+EMAIL_FROM_NAME=Finding
+# Private S3-compatible bucket (Backblaze B2) for student ID photos (required in production)
+S3_ENDPOINT=https://s3.us-west-004.backblazeb2.com
+S3_REGION=us-west-004
+S3_BUCKET=your-private-id-photos-bucket
+S3_ACCESS_KEY_ID=<your-b2-key-id>
+S3_SECRET_ACCESS_KEY=<your-b2-application-key>
+# Days to retain reviewed (Approved or Rejected) ID photos before purge script deletes them
+ID_PHOTO_RETENTION_DAYS=7
 ```
+
+> **Note:** `ENABLE_DEBUG_ENDPOINTS=true` temporarily enables the admin-only `GET /api/admin/debug/client-ip` endpoint to verify `TRUST_PROXY_HOPS` on Render. Set `ENABLE_DEBUG_ENDPOINTS=false` immediately after verification.
+> **Retention:** Schedule `npx tsx scripts/purge-expired-id-photos.ts --apply` daily (or run manually after dry-run) to delete reviewed ID photos older than `ID_PHOTO_RETENTION_DAYS`.
 
 ---
 

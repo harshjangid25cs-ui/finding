@@ -1,28 +1,70 @@
 import { Router, Request, Response } from "express";
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import nodemailer from "nodemailer";
 import { prisma } from "../prisma";
-import { authenticateJwt, optionalJwt, JWT_SECRET } from "../middleware/auth";
+import { authenticateJwt, requireVerified, JWT_SECRET } from "../middleware/auth";
+import { publicUserSelect, selfProfileSelect } from "../db/userSelects";
+import { defaultEmailService } from "../services/email/emailService";
+import { disconnectUserSockets } from "../websocket/chatHub";
+import { invalidateAuthUser } from "../services/authUserCache";
+import {
+  defaultOtpService,
+  buildOtpEmail,
+  OTP_TTL_MINUTES,
+} from "../services/otpService";
+import {
+  normalizeEmailForDelivery,
+  isValidEmailFormat,
+  isDisposableEmailDomain,
+  findUserByCanonicalEmail,
+} from "../utils/email";
+import { resolveClientIp } from "../utils/clientIp";
+import { requireJsonContentType } from "../utils/idPhoto";
+import { idPhotoStorage, validateAndReencodeIdPhoto } from "../services/idPhotoStorage";
+import { requireTurnstile, honeypotCheck, minFillTimeCheck } from "../services/turnstile";
+import { sendServerError } from "../utils/errorHandler";
+import {
+  parseBody,
+  registerSchema,
+  loginSchema,
+  emailOnlySchema,
+  verifyOtpSchema,
+  resetPasswordSchema,
+} from "../validation/schemas";
+import {
+  loginIpLimiter,
+  loginEmailIpLimiter,
+  loginEmailLimiter,
+  registerIpLimiter,
+  registerEmailLimiter,
+  otpSendIpLimiter,
+  otpVerifyIpLimiter,
+  otpVerifyEmailIpLimiter,
+  otpVerifyEmailLimiter,
+  resetPasswordIpLimiter,
+  resetPasswordEmailLimiter,
+  turnstileFallbackIpLimiter,
+  turnstileFallbackEmailLimiter,
+  authIpSafetyLimiter,
+  uploadIdUserLimiter,
+} from "../middleware/rateLimiters";
+
+const turnstileFallbackLimiters = [turnstileFallbackIpLimiter, turnstileFallbackEmailLimiter];
 
 export const authRouter = Router();
 
-// Nodemailer transport for sending verification emails (forced IPv4 for cloud host compatibility)
-const mailTransporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || "smtp.gmail.com",
-  port: Number(process.env.SMTP_PORT) || 587,
-  secure: false, // upgrade later with STARTTLS
-  auth: {
-    user: process.env.SMTP_USER || "",
-    pass: process.env.SMTP_PASS || "",
-  },
-  tls: {
-    rejectUnauthorized: false,
-  },
-  family: 4, // Forces IPv4 resolution to eliminate Render ENETUNREACH IPv6 issues
-} as any);
+const GENERIC_OTP_SENT_MESSAGE =
+  "If this email can be registered, a verification code has been sent. Please check your inbox and spam folder.";
+const MIN_PASSWORD_LENGTH = 8;
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString("hex"), 10);
 
 const generateToken = (user: any) => {
+  const role = user.role || "User";
+  const isAdmin = role === "Admin" || role === "Super Admin";
+  const tv = typeof user.tokenVersion === "number" && Number.isInteger(user.tokenVersion)
+    ? user.tokenVersion
+    : 0;
   return jwt.sign(
     {
       uid: user.id,
@@ -31,20 +73,19 @@ const generateToken = (user: any) => {
       email: user.email,
       mystery_name: user.anonymousUsername,
       mysteryName: user.anonymousUsername,
-      real_name: user.realName,
-      realName: user.realName,
-      role: user.role || "User",
-      college: user.collegeName,
-      branch: user.branch,
+      role,
+      tv,
     },
     JWT_SECRET,
-    { expiresIn: "30d" }
+    { algorithm: "HS256", expiresIn: isAdmin ? "12h" : "7d" }
   );
 };
 
 // POST /api/auth/register
-authRouter.post("/register", async (req: Request, res: Response) => {
+authRouter.post("/register", registerIpLimiter, registerEmailLimiter, honeypotCheck, minFillTimeCheck, requireTurnstile("fallback", undefined, turnstileFallbackLimiters), async (req: Request, res: Response) => {
   try {
+    const parsed = parseBody(registerSchema, req, res);
+    if (!parsed) return;
     const {
       mysteryName,
       email,
@@ -61,26 +102,32 @@ authRouter.post("/register", async (req: Request, res: Response) => {
       avatarUrl,
       bio,
       interests,
-    } = req.body;
+      emailVerificationToken,
+    } = parsed;
 
-    if (!email) {
-      return res.status(400).json({ error: "Email is required." });
+    const cleanEmail = normalizeEmailForDelivery(email);
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      return res.status(400).json({ error: "A valid email address is required." });
     }
-    if (!password || typeof password !== "string" || !password.trim()) {
-      return res.status(400).json({ error: "Password is required." });
+    if (isDisposableEmailDomain(cleanEmail)) {
+      return res.status(400).json({ error: "Please use a permanent email address." });
+    }
+    if (!password || typeof password !== "string" || password.length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.` });
     }
 
-    const cleanEmail = email.trim().toLowerCase();
+    // Server-side verification proof check (single-use, exact email match, domain-separated key)
+    const proofValid = defaultOtpService.consumeVerificationProof(
+      emailVerificationToken,
+      "email_verified",
+      cleanEmail
+    );
+    if (!proofValid) {
+      return res.status(403).json({ error: "Email verification is required." });
+    }
 
-    // Check if email already exists
-    const existingEmail = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: cleanEmail },
-          { email: { equals: cleanEmail, mode: "insensitive" } },
-        ],
-      },
-    });
+    // Check canonical email uniqueness (handles Gmail dots & +tag aliases)
+    const existingEmail = await findUserByCanonicalEmail(prisma, cleanEmail, { id: true });
 
     if (existingEmail) {
       return res.status(400).json({
@@ -105,6 +152,17 @@ authRouter.post("/register", async (req: Request, res: Response) => {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
     const idPhoto = capturedIdImage || studentIdPhotoUrl || null;
+    let photoKey: string | null = null;
+    if (idPhoto) {
+      const processed = await validateAndReencodeIdPhoto(idPhoto);
+      if (!processed.ok) {
+        return res.status(processed.status).json({ error: processed.error });
+      }
+      if (!idPhotoStorage.isConfigured()) {
+        return res.status(503).json({ error: "ID photo storage is temporarily unavailable." });
+      }
+      photoKey = await idPhotoStorage.uploadProcessedPhoto(processed.buffer);
+    }
 
     const user = await prisma.user.create({
       data: {
@@ -119,19 +177,21 @@ authRouter.post("/register", async (req: Request, res: Response) => {
         yearSemester: yearSemester || "1",
         mobileNumber: mobileNumber ? mobileNumber.trim() : "",
         bio: bio || (interests ? (Array.isArray(interests) ? interests.join(", ") : String(interests)) : ""),
-        studentIdPhotoUrl: idPhoto,
+        studentIdPhotoKey: photoKey,
+        studentIdPhotoUrl: null,
         avatarUrl: avatarUrl || null,
         isSetupComplete: true,
       },
     });
 
     // Auto-create Student Verification record
-    if (idPhoto) {
+    if (photoKey) {
       try {
         await prisma.studentVerification.create({
           data: {
             userId: user.id,
-            studentIdPhotoUrl: idPhoto,
+            studentIdPhotoKey: photoKey,
+            studentIdPhotoUrl: null,
             status: "Pending",
           },
         });
@@ -151,48 +211,63 @@ authRouter.post("/register", async (req: Request, res: Response) => {
         semester: user.yearSemester,
         mobile: user.mobileNumber,
         gender: user.gender,
-        capturedIdImage: user.studentIdPhotoUrl,
+        hasIdPhoto: Boolean(user.studentIdPhotoKey),
         isVerifiedBadge: user.isVerifiedBadge,
         college: user.collegeName,
         branch: user.branch,
       },
     });
   } catch (err: any) {
-    console.error("Register error:", err);
-    return res.status(500).json({ error: err.message || "Registration failed." });
+    return sendServerError(res, "auth_register", err);
   }
 });
 
 // POST /api/auth/login
-authRouter.post("/login", async (req: Request, res: Response) => {
+authRouter.post("/login", loginIpLimiter, loginEmailIpLimiter, loginEmailLimiter, honeypotCheck, requireTurnstile("open"), async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: "Email is required." });
+    const parsed = parseBody(loginSchema, req, res);
+    if (!parsed) return;
+    const { email, password } = parsed;
+
+    const rawInput = email.trim();
+    const loginSelect = {
+      id: true,
+      email: true,
+      passwordHash: true,
+      anonymousUsername: true,
+      realName: true,
+      yearSemester: true,
+      mobileNumber: true,
+      gender: true,
+      studentIdPhotoKey: true,
+      isVerifiedBadge: true,
+      collegeName: true,
+      branch: true,
+      role: true,
+      tokenVersion: true,
+      isActive: true,
+    };
+
+    let user: any = null;
+    if (rawInput.includes("@")) {
+      user = await findUserByCanonicalEmail(prisma, rawInput, loginSelect);
+    } else {
+      user = await prisma.user.findFirst({
+        where: { anonymousUsername: rawInput },
+        select: loginSelect,
+      });
     }
-    if (!password || typeof password !== "string" || !password.trim()) {
-      return res.status(400).json({ error: "Password is required." });
+
+    // Always run bcrypt.compare (dummy hash when user missing) to keep timing uniform.
+    const hashToCompare = user?.passwordHash || DUMMY_PASSWORD_HASH;
+    const isValid = await bcrypt.compare(password, hashToCompare);
+    if (!user || !isValid) {
+      return res.status(401).json({ error: "Invalid email or password." });
     }
 
-    const cleanInput = String(email).trim().toLowerCase();
-
-    const user = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: cleanInput },
-          { email: { equals: cleanInput, mode: "insensitive" } },
-          { anonymousUsername: String(email).trim() },
-        ],
-      },
-    });
-
-    if (!user) {
-      return res.status(404).json({ error: "User not found." });
-    }
-
-    const isValid = await bcrypt.compare(password, user.passwordHash);
-    if (!isValid) {
-      return res.status(400).json({ error: "Invalid password." });
+    // Check isActive ONLY after password verification succeeds (no account enumeration).
+    if (!user.isActive) {
+      return res.status(403).json({ error: "Account is deactivated." });
     }
 
     const token = generateToken(user);
@@ -209,14 +284,14 @@ authRouter.post("/login", async (req: Request, res: Response) => {
         semester: user.yearSemester,
         mobile: user.mobileNumber,
         gender: user.gender,
-        capturedIdImage: user.studentIdPhotoUrl,
+        hasIdPhoto: Boolean(user.studentIdPhotoKey),
         isVerifiedBadge: user.isVerifiedBadge,
         college: user.collegeName,
         branch: user.branch,
       },
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || "Login failed." });
+    return sendServerError(res, "auth_login", err);
   }
 });
 
@@ -225,6 +300,7 @@ authRouter.get("/me", authenticateJwt, async (req: Request, res: Response) => {
   try {
     const user = await prisma.user.findUnique({
       where: { id: req.user!.id },
+      select: selfProfileSelect,
     });
 
     if (!user) return res.status(404).json({ error: "User not found." });
@@ -237,132 +313,119 @@ authRouter.get("/me", authenticateJwt, async (req: Request, res: Response) => {
       semester: user.yearSemester,
       mobile: user.mobileNumber,
       gender: user.gender,
-      capturedIdImage: user.studentIdPhotoUrl,
+      hasIdPhoto: Boolean(user.studentIdPhotoKey),
       isVerifiedBadge: user.isVerifiedBadge,
       college: user.collegeName,
       branch: user.branch,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return sendServerError(res, "auth_me", err);
   }
 });
 
-// In-memory OTP storage map with TTL and rate-limiting
-const emailOtpStore = new Map<string, { otp: string; expiresAt: number; lastSentAt: number }>();
-
-// POST /api/auth/send-email-verification
-authRouter.post("/send-email-verification", async (req: Request, res: Response) => {
+// POST /api/auth/send-email-verification (alias: /send-otp)
+const handleSendEmailVerification = async (req: Request, res: Response) => {
   try {
-    const { email } = req.body;
-    const cleanEmail = email.trim().toLowerCase();
+    const parsed = parseBody(emailOnlySchema, req, res);
+    if (!parsed) return;
+    const cleanEmail = normalizeEmailForDelivery(parsed.email);
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      return res.status(400).json({ error: "A valid email address is required." });
+    }
+    if (isDisposableEmailDomain(cleanEmail)) {
+      return res.status(400).json({ error: "Please use a permanent email address." });
+    }
 
-    // Check if email already registered
-    const existingUser = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: cleanEmail },
-          { email: { equals: cleanEmail, mode: "insensitive" } },
-        ],
-      },
-    });
+    const clientIp = resolveClientIp(req);
+    const limit = defaultOtpService.checkSendLimits("email_verified", cleanEmail, clientIp);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+      return res.status(429).json({ error: limit.message });
+    }
 
+    if (!defaultEmailService.hasProviders()) {
+      return res.status(503).json({ error: "Verification is temporarily unavailable. Please try again later." });
+    }
+
+    // Record attempt for rate-limiting before branch so timing/limits stay uniform
+    defaultOtpService.recordSendAttempt("email_verified", cleanEmail, clientIp);
+
+    const existingUser = await findUserByCanonicalEmail(prisma, cleanEmail, { id: true });
     if (existingUser) {
-      return res.status(400).json({
-        error: "An account with this email address already exists. Please sign in instead.",
+      // Never reveal whether an email is already registered
+      return res.json({
+        success: true,
+        message: GENERIC_OTP_SENT_MESSAGE,
+        expiresInMinutes: OTP_TTL_MINUTES,
       });
     }
 
-    const now = Date.now();
-    const existing = emailOtpStore.get(cleanEmail);
-    if (existing && now - existing.lastSentAt < 60000) {
-      const waitSeconds = Math.ceil((60000 - (now - existing.lastSentAt)) / 1000);
-      return res.status(429).json({ error: `Please wait ${waitSeconds} seconds before requesting a new code.` });
-    }
+    const otp = defaultOtpService.createOtp("email_verified", cleanEmail);
+    const emailPayload = buildOtpEmail(otp, "email_verified");
+    const sendResult = await defaultEmailService.sendOtpEmail({
+      to: cleanEmail,
+      ...emailPayload,
+    });
 
-    // Generate 6-digit cryptographic verification code
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = now + 15 * 60 * 1000; // 15 minutes TTL
-
-    emailOtpStore.set(cleanEmail, { otp, expiresAt, lastSentAt: now });
-    console.log(`[EMAIL DISPATCH] Verification OTP for ${cleanEmail}: ${otp}`);
-
-    // Dispatch real email via SMTP if configured
-    if (process.env.SMTP_USER && process.env.SMTP_PASS) {
-      try {
-        await mailTransporter.sendMail({
-          from: process.env.SMTP_FROM || `"Finding Campus App" <${process.env.SMTP_USER}>`,
-          to: cleanEmail,
-          subject: "🔐 Your Finding Campus Verification OTP",
-          html: `
-            <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff;">
-              <h2 style="color: #635744; text-align: center; margin-bottom: 8px;">Campus Smart ID Verification</h2>
-              <p style="color: #4a5568; font-size: 14px; text-align: center;">Enter the following 6-digit verification code to authenticate your student account:</p>
-              <div style="text-align: center; margin: 24px 0;">
-                <span style="font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #7c6f5b; background: #f7f6f0; padding: 14px 28px; border-radius: 12px; display: inline-block; border: 1px dashed #d1c7b7;">${otp}</span>
-              </div>
-              <p style="color: #718096; font-size: 12px; text-align: center;">This code will expire in 15 minutes. Never share this code with anyone.</p>
-            </div>
-          `,
+    if (!sendResult.ok) {
+      defaultOtpService.deleteOtp("email_verified", cleanEmail);
+      if (sendResult.budgetExhausted) {
+        return res.status(503).json({
+          error: "Verification is temporarily busy, please try again later",
         });
-        console.log(`[SMTP SUCCESS] Verification email sent to ${cleanEmail}`);
-      } catch (mailErr: any) {
-        console.error("[SMTP ERROR]:", mailErr.message);
       }
-    } else {
-      console.warn(`[OTP GENERATED (PREVIEW)] ${otp} for ${cleanEmail} (Configure SMTP_USER & SMTP_PASS in Render Environment Variables for live Gmail delivery)`);
+      return res.status(503).json({
+        error: "Verification is temporarily unavailable. Please try again later.",
+      });
     }
 
     return res.json({
       success: true,
-      message: process.env.SMTP_USER && process.env.SMTP_PASS
-        ? `Verification code sent to ${cleanEmail}. Please check your Gmail inbox.`
-        : `Verification code sent! (Development/Preview OTP: ${otp})`,
-      expiresInMinutes: 15,
-      previewOtp: !(process.env.SMTP_USER && process.env.SMTP_PASS) ? otp : undefined,
+      message: GENERIC_OTP_SENT_MESSAGE,
+      expiresInMinutes: OTP_TTL_MINUTES,
     });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || "Failed to send verification code." });
+  } catch {
+    return res.status(500).json({ error: "Failed to send verification code." });
   }
-});
+};
+
+authRouter.post("/send-email-verification", otpSendIpLimiter, honeypotCheck, minFillTimeCheck, requireTurnstile("fallback", undefined, turnstileFallbackLimiters), handleSendEmailVerification);
+authRouter.post("/send-otp", otpSendIpLimiter, honeypotCheck, minFillTimeCheck, requireTurnstile("fallback", undefined, turnstileFallbackLimiters), handleSendEmailVerification);
 
 // POST /api/auth/verify-email-otp
-authRouter.post("/verify-email-otp", async (req: Request, res: Response) => {
+authRouter.post("/verify-email-otp", otpVerifyIpLimiter, otpVerifyEmailIpLimiter, otpVerifyEmailLimiter, async (req: Request, res: Response) => {
   try {
-    const { email, otp } = req.body;
-    if (!email || !otp) {
+    const parsed = parseBody(verifyOtpSchema, req, res);
+    if (!parsed) return;
+    const cleanEmail = normalizeEmailForDelivery(parsed.email);
+    const otp = parsed.otp;
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail) || !otp) {
       return res.status(400).json({ error: "Email and verification code are required." });
     }
 
-    const cleanEmail = String(email).trim().toLowerCase();
-    const record = emailOtpStore.get(cleanEmail);
-    if (!record) {
-      return res.status(400).json({ error: "No verification code requested for this email." });
+    const result = defaultOtpService.verifyOtp("email_verified", cleanEmail, String(otp));
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
     }
 
-    if (Date.now() > record.expiresAt) {
-      emailOtpStore.delete(cleanEmail);
-      return res.status(410).json({ error: "Verification code has expired. Please request a new code." });
-    }
-
-    if (record.otp !== String(otp).trim()) {
-      return res.status(400).json({ error: "Invalid verification code." });
-    }
-
-    // Verification successful - consume code
-    emailOtpStore.delete(cleanEmail);
+    const emailVerificationToken = defaultOtpService.issueVerificationProof(
+      "email_verified",
+      cleanEmail
+    );
 
     return res.json({
       success: true,
       verified: true,
+      emailVerificationToken,
       message: "Email successfully verified!",
     });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || "Failed to verify code." });
+  } catch {
+    return res.status(500).json({ error: "Failed to verify code." });
   }
 });
 
 // GET /api/auth/profile/:username
-authRouter.get("/profile/:username", optionalJwt, async (req: Request, res: Response) => {
+authRouter.get("/profile/:username", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
     const rawUsername = decodeURIComponent(String(req.params.username || "")).replace(/^@/, "").trim();
     const user = await prisma.user.findFirst({
@@ -372,13 +435,8 @@ authRouter.get("/profile/:username", optionalJwt, async (req: Request, res: Resp
           { id: rawUsername },
         ],
       },
-      include: {
-        confessions: {
-          where: { isApproved: true, status: "visible" },
-          take: 5,
-          orderBy: { createdAt: "desc" },
-          include: { likes: true },
-        },
+      select: {
+        ...publicUserSelect,
         _count: {
           select: { confessions: true, confessionLikes: true },
         },
@@ -415,83 +473,259 @@ authRouter.get("/profile/:username", optionalJwt, async (req: Request, res: Resp
       collegeName: user.collegeName || "Arya (MAIN), kukas",
       branch: user.branch || "CS",
       yearSemester: user.yearSemester || "1",
-      gender: user.gender || "Student",
       interests,
       storiesCount: user._count.confessions,
       likesReceived: user._count.confessionLikes,
       joinedAt: user.createdAt,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || "Failed to fetch user profile" });
+    return sendServerError(res, "auth_profile_username", err);
   }
 });
 
 // POST /api/auth/upload-id
-authRouter.post("/upload-id", optionalJwt, async (req: Request, res: Response) => {
+authRouter.post("/upload-id", authIpSafetyLimiter, authenticateJwt, uploadIdUserLimiter, requireJsonContentType, async (req: Request, res: Response) => {
   try {
-    const { capturedIdImage, studentIdPhotoUrl, email, mysteryName } = req.body;
-    const photoUrl = capturedIdImage || studentIdPhotoUrl;
-    if (!photoUrl) {
-      return res.status(400).json({ error: "No ID photo provided." });
+    const { capturedIdImage, studentIdPhotoUrl } = req.body ?? {};
+    const processed = await validateAndReencodeIdPhoto(capturedIdImage || studentIdPhotoUrl);
+    if (!processed.ok) {
+      return res.status(processed.status).json({ error: processed.error });
     }
 
-    let userId = req.user?.id;
-    let user: any = null;
+    if (!idPhotoStorage.isConfigured()) {
+      return res.status(503).json({ error: "ID photo storage is temporarily unavailable." });
+    }
 
-    if (userId) {
-      user = await prisma.user.findUnique({ where: { id: userId } });
-    }
-    if (!user && email) {
-      user = await prisma.user.findFirst({
-        where: { email: { equals: String(email).trim().toLowerCase(), mode: "insensitive" } },
-      });
-    }
-    if (!user && mysteryName) {
-      user = await prisma.user.findFirst({
-        where: { anonymousUsername: { equals: String(mysteryName).trim(), mode: "insensitive" } },
-      });
-    }
+    // Always bind upload strictly to the verified JWT subject; never trust body email/mysteryName.
+    const userId = req.user!.id;
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
 
     if (!user) {
-      return res.status(404).json({ error: "User account not found. Please log in or complete registration before uploading ID." });
+      return res.status(404).json({ error: "User account not found." });
     }
 
-    // Update user record with the ID photo
+    const photoKey = await idPhotoStorage.uploadProcessedPhoto(processed.buffer);
+
+    // Store only the random object key (never base64 data URLs)
     await prisma.user.update({
       where: { id: user.id },
-      data: { studentIdPhotoUrl: photoUrl },
+      data: { studentIdPhotoKey: photoKey, studentIdPhotoUrl: null },
+      select: { id: true },
     });
 
     // Create or update StudentVerification record
     const existingVer = await prisma.studentVerification.findFirst({
       where: { userId: user.id },
+      select: { id: true },
     });
 
     if (existingVer) {
       await prisma.studentVerification.update({
         where: { id: existingVer.id },
         data: {
-          studentIdPhotoUrl: photoUrl,
+          studentIdPhotoKey: photoKey,
+          studentIdPhotoUrl: null,
+          studentIdPhotoDeletedAt: null,
           status: "Pending",
           submittedAt: new Date(),
         },
+        select: { id: true },
       });
     } else {
       await prisma.studentVerification.create({
         data: {
           userId: user.id,
-          studentIdPhotoUrl: photoUrl,
+          studentIdPhotoKey: photoKey,
+          studentIdPhotoUrl: null,
           status: "Pending",
         },
+        select: { id: true },
       });
     }
 
     return res.json({
       success: true,
+      hasIdPhoto: true,
       message: "ID photo submitted successfully for verification.",
     });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || "Failed to submit ID photo." });
+  } catch {
+    return res.status(500).json({ error: "Failed to submit ID photo." });
+  }
+});
+
+const GENERIC_RESET_SENT_MESSAGE =
+  "If an account exists for this email, a password reset code has been sent. Please check your inbox and spam folder.";
+
+// POST /api/auth/forgot-password
+authRouter.post("/forgot-password", otpSendIpLimiter, honeypotCheck, requireTurnstile("fallback", undefined, turnstileFallbackLimiters), async (req: Request, res: Response) => {
+  try {
+    const parsed = parseBody(emailOnlySchema, req, res);
+    if (!parsed) return;
+    const cleanEmail = normalizeEmailForDelivery(parsed.email);
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      return res.status(400).json({ error: "A valid email address is required." });
+    }
+
+    const clientIp = resolveClientIp(req);
+    const limit = defaultOtpService.checkSendLimits("password_reset", cleanEmail, clientIp);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+      return res.status(429).json({ error: limit.message });
+    }
+
+    if (!defaultEmailService.hasProviders()) {
+      return res.status(503).json({
+        error: "Password reset service is temporarily unavailable. Please try again later.",
+      });
+    }
+
+    defaultOtpService.recordSendAttempt("password_reset", cleanEmail, clientIp);
+
+    const existingUser = await findUserByCanonicalEmail(prisma, cleanEmail, {
+      id: true,
+      email: true,
+      isActive: true,
+    });
+    if (!existingUser || !existingUser.isActive) {
+      // Uniform response regardless of whether account exists or is active
+      return res.json({
+        success: true,
+        message: GENERIC_RESET_SENT_MESSAGE,
+        expiresInMinutes: OTP_TTL_MINUTES,
+      });
+    }
+
+    const otp = defaultOtpService.createOtp("password_reset", cleanEmail);
+    const emailPayload = buildOtpEmail(otp, "password_reset");
+    const sendResult = await defaultEmailService.sendOtpEmail({
+      to: cleanEmail,
+      ...emailPayload,
+    });
+
+    if (!sendResult.ok) {
+      defaultOtpService.deleteOtp("password_reset", cleanEmail);
+      if (sendResult.budgetExhausted) {
+        return res.status(503).json({
+          error: "Verification is temporarily busy, please try again later",
+        });
+      }
+      return res.status(503).json({
+        error: "Password reset service is temporarily unavailable. Please try again later.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: GENERIC_RESET_SENT_MESSAGE,
+      expiresInMinutes: OTP_TTL_MINUTES,
+    });
+  } catch {
+    return res.status(500).json({ error: "Failed to process password reset request." });
+  }
+});
+
+// POST /api/auth/verify-reset-otp
+authRouter.post("/verify-reset-otp", otpVerifyIpLimiter, otpVerifyEmailIpLimiter, otpVerifyEmailLimiter, async (req: Request, res: Response) => {
+  try {
+    const parsed = parseBody(verifyOtpSchema, req, res);
+    if (!parsed) return;
+    const cleanEmail = normalizeEmailForDelivery(parsed.email);
+    const otp = parsed.otp;
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail) || !otp) {
+      return res.status(400).json({ error: "Email and verification code are required." });
+    }
+
+    const result = defaultOtpService.verifyOtp("password_reset", cleanEmail, String(otp));
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    const passwordResetToken = defaultOtpService.issueVerificationProof(
+      "password_reset",
+      cleanEmail
+    );
+
+    return res.json({
+      success: true,
+      verified: true,
+      passwordResetToken,
+      message: "Reset code verified.",
+    });
+  } catch {
+    return res.status(500).json({ error: "Failed to verify reset code." });
+  }
+});
+
+// POST /api/auth/reset-password
+authRouter.post("/reset-password", resetPasswordIpLimiter, resetPasswordEmailLimiter, async (req: Request, res: Response) => {
+  try {
+    const parsed = parseBody(resetPasswordSchema, req, res);
+    if (!parsed) return;
+    const cleanEmail = normalizeEmailForDelivery(parsed.email);
+    const { passwordResetToken, newPassword } = parsed;
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      return res.status(400).json({ error: "A valid email address is required." });
+    }
+    if (!newPassword || typeof newPassword !== "string" || newPassword.length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({
+        error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters long.`,
+      });
+    }
+
+    const proofValid = defaultOtpService.consumeVerificationProof(
+      passwordResetToken,
+      "password_reset",
+      cleanEmail
+    );
+    if (!proofValid) {
+      return res.status(403).json({ error: "Valid password reset verification is required." });
+    }
+
+    const user = await findUserByCanonicalEmail(prisma, cleanEmail, {
+      id: true,
+      isActive: true,
+    });
+    if (!user || !user.isActive) {
+      return res.status(400).json({ error: "Unable to reset password." });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(newPassword, salt);
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash, tokenVersion: { increment: 1 } },
+      select: { id: true },
+    });
+    invalidateAuthUser(user.id);
+
+    disconnectUserSockets(user.id, "Password reset");
+
+    return res.json({
+      success: true,
+      message: "Password updated successfully. Please sign in.",
+    });
+  } catch {
+    return res.status(500).json({ error: "Failed to reset password." });
+  }
+});
+
+// POST /api/auth/logout-all — revokes all existing sessions/JWTs for the authenticated user
+authRouter.post("/logout-all", authenticateJwt, async (req: Request, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    await prisma.user.update({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+      select: { id: true },
+    });
+    invalidateAuthUser(userId);
+    disconnectUserSockets(userId, "Logged out of all devices");
+    return res.json({ success: true, message: "Signed out of all devices." });
+  } catch {
+    return res.status(500).json({ error: "Failed to sign out of all devices." });
   }
 });
 

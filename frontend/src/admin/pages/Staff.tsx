@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { formatDateTimeIst, formatFullIst } from '../../utils/time';
 import { StaffAdmin } from '../types/models';
 import { Shield, UserPlus, Power, Trash2, Key, CheckCircle } from 'lucide-react';
 import { useAuth } from '../store/AuthContext';
@@ -128,7 +129,7 @@ export default function Staff() {
                       </span>
                     </div>
                     <p className="text-xs text-[var(--color-on-surface-variant)]">{member.email}</p>
-                    <p className="text-[10px] text-gray-400 mt-1">Last activity: {new Date(member.lastLogin).toLocaleString()}</p>
+                    <p className="text-[10px] text-gray-400 mt-1" title={formatFullIst(member.lastLogin)}>Last activity: {formatDateTimeIst(member.lastLogin) || member.lastLogin}</p>
                   </div>
                 </div>
 

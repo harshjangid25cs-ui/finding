@@ -53,6 +53,7 @@ export function CreateConfession() {
           id: res?.id || crypto.randomUUID(),
           author: res?.author || user?.secretName || ("Anon-" + Math.floor(Math.random() * 9000 + 1000)),
           time: "Just now",
+          createdAt: res?.createdAt || new Date().toISOString(),
           content: text.trim(),
           likes: 0,
           likedByMe: false,
@@ -69,8 +70,14 @@ export function CreateConfession() {
         navigate("/feed");
       }, 800);
     } catch (err: any) {
+      const msg = String(err?.message || "");
+      if (msg.includes("401") || /unauthorized/i.test(msg)) {
+        showToast("Please sign in to post a story.");
+        navigate("/login");
+        return;
+      }
       console.error("Backend Confession creation error:", err);
-      showToast(err.message || "Failed to post story. Please try again.");
+      showToast(msg || "Failed to post story. Please try again.");
       submittingRef.current = false;
       setIsSubmitting(false);
     }

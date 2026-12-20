@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
+import { formatDateTimeIst, formatFullIst } from '../../utils/time';
 import { Confession } from '../types/models';
 import { Filter, Eye, EyeOff, Trash2, Megaphone, Pin, Plus } from 'lucide-react';
 
@@ -136,7 +137,7 @@ export default function Confessions() {
                       {conf.type}
                     </span>
                   </div>
-                  <span className="text-[10px] opacity-50">{new Date(conf.time).toLocaleString()}</span>
+                  <span className="text-[10px] opacity-50" title={formatFullIst(conf.time)}>{formatDateTimeIst(conf.time)}</span>
                 </div>
                 
                 <div className="flex items-center gap-2 mb-2 text-xs font-medium text-[var(--color-on-surface-variant)]">

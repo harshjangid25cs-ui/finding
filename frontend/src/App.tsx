@@ -7,6 +7,8 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, Outlet }
 import { Layout } from "./components/Layout";
 import { GlobalLoader } from "./components/GlobalLoader";
 import { AppProvider, useUser } from "./store/AppContext";
+import { getAuthToken } from "./services/apiClient";
+import { computeRouteRedirect } from "./utils/session";
 
 
 import { Onboarding } from "./pages/Onboarding";
@@ -29,17 +31,15 @@ import { AdminModule } from "./admin/App";
 function ProtectedRoute() {
   const user = useUser();
   const location = useLocation();
+  const hasToken = Boolean(getAuthToken());
+  const redirectTarget = computeRouteRedirect(
+    location.pathname,
+    hasToken,
+    Boolean(user?.isSetupComplete)
+  );
 
-  if (location.pathname.startsWith("/admin")) {
-    return <Outlet />;
-  }
-
-  if (!user?.isSetupComplete && location.pathname !== "/" && location.pathname !== "/login" && !location.pathname.startsWith("/setup")) {
-    return <Navigate to="/" replace />;
-  }
-
-  if (user?.isSetupComplete && (location.pathname === "/" || location.pathname === "/login" || location.pathname.startsWith("/setup"))) {
-    return <Navigate to="/feed" replace />;
+  if (redirectTarget && redirectTarget !== location.pathname) {
+    return <Navigate to={redirectTarget} replace />;
   }
 
   return <Outlet />;

@@ -1,18 +1,33 @@
-import React, { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import React, { useState, useCallback, useEffect } from "react";
+import { useNavigate, Link, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Mail, Lock, Eye, EyeOff, LogIn, Sparkles } from "lucide-react";
 import { useAppStore } from "../store/AppContext";
 import { authService } from "../services/apiClient";
+import { TurnstileWidget } from "../components/TurnstileWidget";
 
 export function Login() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { dispatch } = useAppStore();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileReset, setTurnstileReset] = useState(0);
+  const [contactPref, setContactPref] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const handleTurnstileToken = useCallback((token: string) => setTurnstileToken(token), []);
+
+  useEffect(() => {
+    const reason = searchParams.get("reason");
+    if (reason === "deactivated") {
+      setErrorMessage("Your account has been deactivated. Please contact support.");
+    } else if (reason === "expired") {
+      setErrorMessage("Your session has ended. Please sign in again.");
+    }
+  }, [searchParams]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,7 +44,12 @@ export function Login() {
     setErrorMessage("");
 
     try {
-      const res = await authService.login(email.trim(), password.trim());
+      const res = await authService.login(
+        email.trim(),
+        password.trim(),
+        turnstileToken || undefined,
+        { contact_pref_x1: contactPref }
+      );
       if (res && res.accessToken) {
         const u = res.user || {};
         dispatch({
@@ -52,6 +72,7 @@ export function Login() {
         setErrorMessage(res?.error || "Invalid email or password.");
       }
     } catch (err: any) {
+      setTurnstileReset((n) => n + 1);
       setErrorMessage(err?.message || "Invalid email or password. Please try again.");
     } finally {
       setIsLoading(false);
@@ -95,6 +116,17 @@ export function Login() {
 
         {/* Login Form */}
         <form onSubmit={handleLogin} className="flex flex-col gap-4">
+          {/* Honeypot field: hidden from real users; bots that fill it are rejected server-side */}
+          <input
+            type="text"
+            name="contact_pref_x1"
+            value={contactPref}
+            onChange={(e) => setContactPref(e.target.value)}
+            tabIndex={-1}
+            autoComplete="off"
+            aria-hidden="true"
+            style={{ position: "absolute", left: "-9999px", opacity: 0, pointerEvents: "none" }}
+          />
           {/* Email Input */}
           <div className="neo-inset rounded-2xl p-4 bg-surface flex flex-col gap-1.5 transition-all focus-within:ring-2 focus-within:ring-primary/40">
             <label className="text-xs font-bold uppercase tracking-widest text-tertiary ml-1 flex items-center gap-1.5">
@@ -144,6 +176,8 @@ export function Login() {
               </button>
             </div>
           </div>
+
+          <TurnstileWidget onToken={handleTurnstileToken} resetSignal={turnstileReset} />
 
           {/* Error message alert */}
           {errorMessage && (

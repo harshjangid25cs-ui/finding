@@ -2,7 +2,11 @@ import { useState, useEffect } from "react";
 import { EyeOff, Heart, Info, Check, X, MessageSquare, RefreshCw, Send, Bell, Sparkles } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore, useConnectionRequests, useConfessions } from "../store/AppContext";
-import { interactionService, apiFetch } from "../services/apiClient";
+import { interactionService, apiFetch, isVerificationRequiredError } from "../services/apiClient";
+import { VerificationPendingBanner } from "../components/VerificationPendingBanner";
+import { formatRelativeIst, formatFullIst, useNowTick } from "../utils/time";
+import { toSafeHttpsUrl } from "../utils/url";
+import { useSmartPoll } from "../hooks/useSmartPoll";
 
 export function Activity() {
   const navigate = useNavigate();
@@ -13,20 +17,23 @@ export function Activity() {
   const [liveNotifications, setLiveNotifications] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<"requests" | "confessions" | "activity">("requests");
   const [loadingRequests, setLoadingRequests] = useState(false);
+  const [verificationRequired, setVerificationRequired] = useState(false);
+  const nowMs = useNowTick(60_000);
 
-  const fetchLiveAlerts = () => {
+  const fetchLiveAlerts = (signal?: AbortSignal) => {
     setLoadingRequests(true);
 
     // 1. Fetch Interaction Requests
-    interactionService
-      .getMyRequests()
+    return interactionService
+      .getMyRequests(signal)
       .then((res: any) => {
+        setVerificationRequired(false);
         if (res) {
           if (res.incoming && Array.isArray(res.incoming)) {
             const mappedIncoming = res.incoming.map((r: any) => ({
               id: r.id?.toString(),
               fromUser: r.fromUser || "Anonymous",
-              avatarUrl: r.avatarUrl || null,
+              avatarUrl: toSafeHttpsUrl(r.avatarUrl) || null,
               status: r.status === "accepted" ? "accepted" : r.status === "declined" ? "declined" : "pending",
               confessionContent: r.confessionContent,
               confessionId: r.confessionId,
@@ -51,7 +58,13 @@ export function Activity() {
           }
         }
       })
-      .catch((err) => console.warn("Failed to fetch live requests:", err));
+      .catch((err) => {
+        if (isVerificationRequiredError(err)) {
+          setVerificationRequired(true);
+          return;
+        }
+        console.warn("Failed to fetch live requests:", err);
+      });
 
     // 2. Fetch In-App Notifications
     apiFetch("/notifications")
@@ -65,15 +78,17 @@ export function Activity() {
   };
 
   useEffect(() => {
-    fetchLiveAlerts();
-    const interval = setInterval(fetchLiveAlerts, 3000);
-    window.addEventListener("focus", fetchLiveAlerts);
-
+    const onVerified = () => {
+      void fetchLiveAlerts();
+    };
+    window.addEventListener("finding:verified", onVerified);
     return () => {
-      clearInterval(interval);
-      window.removeEventListener("focus", fetchLiveAlerts);
+      window.removeEventListener("finding:verified", onVerified);
     };
   }, []);
+
+  // Smart fallback poll (35s ± 20% jitter, pauses when hidden, backoff on errors, stops on 401/403)
+  useSmartPoll((signal) => fetchLiveAlerts(signal), 35_000);
 
   const handleAccept = async (id: string) => {
     try {
@@ -132,6 +147,11 @@ export function Activity() {
       </div>
 
       <div className="relative w-full">
+        {verificationRequired && (
+          <div className="mb-4">
+            <VerificationPendingBanner message="Verify your student ID to send or manage connection requests." />
+          </div>
+        )}
         <div className="flex gap-2 w-full pb-1">
           <button
             onClick={() => setActiveTab("requests")}
@@ -359,8 +379,8 @@ export function Activity() {
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-bold text-on-surface">{notif.title}</p>
                     <p className="text-xs text-on-surface-variant truncate">{notif.body}</p>
-                    <p className="text-[10px] text-outline mt-0.5">
-                      {new Date(notif.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    <p className="text-[10px] text-outline mt-0.5" title={formatFullIst(notif.createdAt)}>
+                      {formatRelativeIst(notif.createdAt, nowMs)}
                     </p>
                   </div>
                 </div>

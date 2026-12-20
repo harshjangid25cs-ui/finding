@@ -2,7 +2,10 @@ import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, MessageSquare, Sparkles, Lock, X, CheckCheck, CircleDot, ArrowRight } from "lucide-react";
 import { useAppStore, useChats } from "../store/AppContext";
-import { chatService } from "../services/apiClient";
+import { chatService, isVerificationRequiredError } from "../services/apiClient";
+import { VerificationPendingBanner } from "../components/VerificationPendingBanner";
+import { formatRelativeIst, formatFullIst, useNowTick } from "../utils/time";
+import { useSmartPoll } from "../hooks/useSmartPoll";
 
 export function ChatList() {
   const navigate = useNavigate();
@@ -11,11 +14,14 @@ export function ChatList() {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeTab, setActiveTab] = useState<"all" | "unread">("all");
   const [loading, setLoading] = useState(false);
+  const [verificationRequired, setVerificationRequired] = useState(false);
+  const nowMs = useNowTick(60_000);
 
-  const fetchLiveChats = (silent = true) => {
+  const fetchLiveChats = (silent = true, signal?: AbortSignal) => {
     if (!silent) setLoading(true);
-    chatService.getMyChatRooms(silent)
+    return chatService.getMyChatRooms(silent, signal)
       .then((res: any) => {
+        setVerificationRequired(false);
         const rawRooms = Array.isArray(res) ? res : (res?.items || res?.threads || []);
         if (Array.isArray(rawRooms)) {
           const mapped = rawRooms.map((room: any) => {
@@ -26,7 +32,8 @@ export function ChatList() {
               letter: room.letter || (partnerName ? partnerName.charAt(0).toUpperCase() : "A"),
               status: room.status || "Online",
               lastMessage: room.lastMessage || "Chat room created! Say hello 👋",
-              time: room.time || "Recently",
+              time: room.lastMessageAt || room.createdAt || "",
+              lastMessageAt: room.lastMessageAt || room.createdAt || null,
               lastActiveTime: room.lastActiveTime || (room.createdAt ? new Date(room.createdAt).getTime() : 0),
               unread: Boolean(room.unread),
               messages: room.messages || [],
@@ -37,19 +44,30 @@ export function ChatList() {
           dispatch({ type: "SET_CHATS", chats: mapped });
         }
       })
-      .catch((err) => console.warn("Live chats fetch notice:", err))
+      .catch((err) => {
+        if (isVerificationRequiredError(err)) {
+          setVerificationRequired(true);
+          return;
+        }
+        console.warn("Live chats fetch notice:", err);
+      })
       .finally(() => {
         if (!silent) setLoading(false);
       });
   };
 
   useEffect(() => {
-    fetchLiveChats(true);
-    const interval = setInterval(() => {
-      fetchLiveChats(true);
-    }, 3500);
-    return () => clearInterval(interval);
+    const onVerified = () => {
+      void fetchLiveChats(true);
+    };
+    window.addEventListener("finding:verified", onVerified);
+    return () => {
+      window.removeEventListener("finding:verified", onVerified);
+    };
   }, []);
+
+  // Smart fallback poll (35s ± 20% jitter, pauses when hidden, aborts on unmount)
+  useSmartPoll((signal) => fetchLiveChats(true, signal), 35_000);
 
   // Sort chats so recent ones are on top
   const sortedChats = [...chatsStore].sort((a: any, b: any) => {
@@ -104,6 +122,10 @@ export function ChatList() {
           <span>Encrypted</span>
         </div>
       </div>
+
+      {verificationRequired && (
+        <VerificationPendingBanner message="Verify your student ID to start and read anonymous chats." />
+      )}
 
       {/* ─── TOP ACTIVE CONNECTIONS REEL ─── */}
       {chatsStore.length > 0 && (
@@ -241,10 +263,13 @@ export function ChatList() {
                       <span className="w-2 h-2 rounded-full bg-primary inline-block shrink-0" />
                     )}
                   </div>
-                  <span className={`text-[11px] font-semibold shrink-0 ml-2 ${
-                    chat.unread ? "text-primary font-bold" : "text-on-surface-variant/70"
-                  }`}>
-                    {chat.time}
+                  <span
+                    className={`text-[11px] font-semibold shrink-0 ml-2 ${
+                      chat.unread ? "text-primary font-bold" : "text-on-surface-variant/70"
+                    }`}
+                    title={formatFullIst((chat as any).lastMessageAt || chat.createdAt || chat.time)}
+                  >
+                    {formatRelativeIst((chat as any).lastMessageAt || chat.createdAt || chat.time, nowMs)}
                   </span>
                 </div>
 

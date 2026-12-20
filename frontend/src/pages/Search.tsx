@@ -1,18 +1,44 @@
 import React, { useState, useEffect } from "react";
 import { Search as SearchIcon, SlidersHorizontal, MapPin, Brain } from "lucide-react";
-import { apiFetch } from "../services/apiClient";
+import { apiFetch, isVerificationRequiredError } from "../services/apiClient";
+import { VerificationPendingBanner } from "../components/VerificationPendingBanner";
+import { toSafeHttpsUrl } from "../utils/url";
 
 export function Search() {
   const [liveUsers, setLiveUsers] = useState<any[]>([]);
+  const [requiresAuth, setRequiresAuth] = useState(false);
+  const [verificationRequired, setVerificationRequired] = useState(false);
 
-  useEffect(() => {
+  const loadDiscover = () => {
     apiFetch("/discover?page=1&pageSize=10")
       .then((res: any) => {
+        setRequiresAuth(false);
+        setVerificationRequired(false);
         if (res && res.items && Array.isArray(res.items)) {
           setLiveUsers(res.items);
         }
       })
-      .catch((err) => console.warn("Live discover fetch notice:", err));
+      .catch((err: any) => {
+        const msg = String(err?.message || "");
+        if (isVerificationRequiredError(err)) {
+          setVerificationRequired(true);
+          setLiveUsers([]);
+          return;
+        }
+        if (err?.status === 401 || msg.includes("401") || /unauthorized/i.test(msg)) {
+          setRequiresAuth(true);
+          setLiveUsers([]);
+          return;
+        }
+        console.warn("Live discover fetch notice:", err);
+      });
+  };
+
+  useEffect(() => {
+    loadDiscover();
+    const onVerified = () => loadDiscover();
+    window.addEventListener("finding:verified", onVerified);
+    return () => window.removeEventListener("finding:verified", onVerified);
   }, []);
 
   return (
@@ -47,17 +73,26 @@ export function Search() {
 
       <div>
         <h2 className="text-2xl font-bold text-on-surface mb-6">Discover Connections</h2>
+        {verificationRequired && (
+          <div className="mb-4">
+            <VerificationPendingBanner message="Verify your student ID to discover other campus profiles and connect." />
+          </div>
+        )}
+        {requiresAuth && (
+          <p className="text-sm text-on-surface-variant mb-4">
+            Sign in to discover campus handles.
+          </p>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {liveUsers.map((u: any, idx: number) => (
             <DiscoverCard
               key={u.id || idx}
-              username={u.mysteryName || u.realName || "Anon Student"}
+              username={u.mysteryName || "Anon Student"}
               distance={u.yearSemester ? `Semester ${u.yearSemester}` : "Campus Member"}
               match="95%"
               quote={u.interests ? `Interests: ${u.interests.join(", ")}` : "College member looking for genuine connections."}
               tags={u.interests || ["Student", "Campus"]}
-              avatarUrl={u.capturedIdImage || undefined}
-              icon={!u.capturedIdImage ? <Brain className="w-8 h-8" /> : undefined}
+              icon={<Brain className="w-8 h-8" />}
             />
           ))}
 
@@ -115,8 +150,8 @@ function DiscoverCard({
         🔥 {match} Match
       </div>
       <div className="flex items-center gap-4 mb-4">
-        {avatarUrl ? (
-          <img src={avatarUrl} alt="Avatar" className="w-16 h-16 rounded-full object-cover neo-outset" />
+        {toSafeHttpsUrl(avatarUrl) ? (
+          <img src={toSafeHttpsUrl(avatarUrl)} alt="Avatar" className="w-16 h-16 rounded-full object-cover neo-outset" />
         ) : (
           <div className="w-16 h-16 rounded-full bg-surface-variant flex items-center justify-center neo-outset text-tertiary">
             {icon}

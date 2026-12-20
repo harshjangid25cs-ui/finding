@@ -4,3 +4,11 @@ node_modules/
 !.env.example
 dist/
 build/
+bin/
+obj/
+.vs/
+*.suo
+*.user
+*.log
+coverage/
+backend/scripts/load/.generated/

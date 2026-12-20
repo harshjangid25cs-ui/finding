@@ -1,31 +1,34 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
-import { authenticateJwt, optionalJwt } from "../middleware/auth";
+import { authenticateJwt, requireVerified } from "../middleware/auth";
 import { emitToUser, broadcastGlobal } from "../websocket/chatHub";
+import { publicAuthorSelect } from "../db/userSelects";
+import { sendServerError } from "../utils/errorHandler";
+import { canAccessConfession } from "./confession.routes";
+import { parseBody, interactionRespondSchema, interactionActionSchema } from "../validation/schemas";
 
 export const interactionRouter = Router();
 
 // GET /api/interaction/my
-interactionRouter.get("/my", authenticateJwt, async (req: Request, res: Response) => {
+interactionRouter.get("/my", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   try {
     const userId = req.user!.id;
-    const dbUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (!dbUser) {
-      return res.status(401).json({ error: "Unauthorized user." });
-    }
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
 
     const allRequests = await prisma.interactionRequest.findMany({
       where: {
-        OR: [{ confessorId: dbUser.id }, { targetUserId: dbUser.id }],
+        OR: [{ confessorId: userId }, { targetUserId: userId }],
       },
       include: {
-        targetUser: true,
-        confessor: true,
-        confession: true,
-        chatRoom: true,
+        targetUser: { select: { id: true, anonymousUsername: true, avatarUrl: true } },
+        confessor: { select: { id: true, anonymousUsername: true, avatarUrl: true } },
+        confession: { select: { id: true, content: true, targetPerson: true } },
+        chatRoom: { select: { id: true } },
       },
       orderBy: { createdAt: "desc" },
+      take: limit,
     });
 
     const incoming: any[] = [];
@@ -36,7 +39,7 @@ interactionRouter.get("/my", authenticateJwt, async (req: Request, res: Response
 
       if (isTaggedStoryRequest) {
         // Tagged story flow: Author (confessorId) initiated -> Tagged student (targetUserId) receives action
-        if (r.targetUserId === dbUser.id) {
+        if (r.targetUserId === userId) {
           incoming.push({
             id: r.id,
             fromUser: r.confessor?.anonymousUsername || "Author",
@@ -46,28 +49,29 @@ interactionRouter.get("/my", authenticateJwt, async (req: Request, res: Response
             confessionContent: r.confession?.content || "Secret tagged confession for you",
             status: (r.confessorAction || "pending").toLowerCase(),
             response: r.targetResponse,
-            createdAt: r.createdAt,
+            createdAt: r.createdAt.toISOString(),
             chatRoomId: r.chatRoom?.id || null,
             isTaggedStory: true,
           });
-        } else if (r.confessorId === dbUser.id) {
+        } else if (r.confessorId === userId) {
+          const typedTarget = r.confession?.targetPerson?.trim();
           outgoing.push({
             id: r.id,
-            toUser: r.targetUser?.anonymousUsername || r.targetUser?.realName || "Tagged Student",
+            toUser: typedTarget || r.targetUser?.anonymousUsername || "Tagged Student",
             authorId: r.targetUserId,
             avatarUrl: r.targetUser?.avatarUrl || null,
             confessionId: r.confessionId,
-            confessionContent: r.confession?.content || "Story tagged for " + (r.targetUser?.realName || "student"),
+            confessionContent: r.confession?.content || (typedTarget ? `Story tagged for ${typedTarget}` : "Tagged story"),
             status: (r.confessorAction || "pending").toLowerCase(),
             response: r.targetResponse,
-            createdAt: r.createdAt,
+            createdAt: r.createdAt.toISOString(),
             chatRoomId: r.chatRoom?.id || null,
             isTaggedStory: true,
           });
         }
       } else {
         // Viewer interaction flow: Viewer (targetUserId) requested -> Author (confessorId) receives action
-        if (r.confessorId === dbUser.id) {
+        if (r.confessorId === userId) {
           incoming.push({
             id: r.id,
             fromUser: r.targetUser?.anonymousUsername || "Anonymous",
@@ -77,11 +81,11 @@ interactionRouter.get("/my", authenticateJwt, async (req: Request, res: Response
             confessionContent: r.confession?.content || "",
             status: (r.confessorAction || "pending").toLowerCase(),
             response: r.targetResponse,
-            createdAt: r.createdAt,
+            createdAt: r.createdAt.toISOString(),
             chatRoomId: r.chatRoom?.id || null,
             isTaggedStory: false,
           });
-        } else if (r.targetUserId === dbUser.id) {
+        } else if (r.targetUserId === userId) {
           outgoing.push({
             id: r.id,
             toUser: r.confessor?.anonymousUsername || "Author",
@@ -91,7 +95,7 @@ interactionRouter.get("/my", authenticateJwt, async (req: Request, res: Response
             confessionContent: r.confession?.content || "",
             status: (r.confessorAction || "pending").toLowerCase(),
             response: r.targetResponse,
-            createdAt: r.createdAt,
+            createdAt: r.createdAt.toISOString(),
             chatRoomId: r.chatRoom?.id || null,
             isTaggedStory: false,
           });
@@ -106,26 +110,35 @@ interactionRouter.get("/my", authenticateJwt, async (req: Request, res: Response
       count: incoming.length + outgoing.length,
     });
   } catch (err: any) {
-    console.error("Fetch interactions error:", err.message);
-    return res.status(500).json({ error: "Failed to fetch interaction requests from database." });
+    return sendServerError(res, "interaction_my", err);
   }
 });
 
 // POST /api/interaction/respond
-interactionRouter.post("/respond", authenticateJwt, async (req: Request, res: Response) => {
+interactionRouter.post("/respond", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
-    const { confessionId, response } = req.body;
+    const parsed = parseBody(interactionRespondSchema, req, res);
+    if (!parsed) return;
+    const { confessionId, response } = parsed;
     const userId = req.user!.id;
 
     const confession = await prisma.confession.findUnique({
       where: { id: confessionId },
-      include: { author: true },
+      include: { author: { select: publicAuthorSelect } },
     });
     if (!confession) {
       return res.status(404).json({ error: "Confession not found." });
     }
 
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const access = await canAccessConfession(req.user!, confession);
+    if (!access.ok) {
+      return res.status(access.status).json(access.payload);
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, anonymousUsername: true },
+    });
     if (!user) {
       return res.status(404).json({ error: "User account not found." });
     }
@@ -182,7 +195,7 @@ interactionRouter.post("/respond", authenticateJwt, async (req: Request, res: Re
         confessionId: confession.id,
         confessionContent: confession.content,
         status: "pending",
-        createdAt: interaction.createdAt,
+        createdAt: interaction.createdAt.toISOString(),
       });
       broadcastGlobal("AdminActivity", {
         type: "interaction",
@@ -193,15 +206,16 @@ interactionRouter.post("/respond", authenticateJwt, async (req: Request, res: Re
 
     return res.json({ success: true, interactionId: interaction.id });
   } catch (err: any) {
-    console.error("Interaction respond error:", err.message);
-    return res.status(500).json({ error: err.message || "Failed to respond." });
+    return sendServerError(res, "interaction_respond", err);
   }
 });
 
 // POST /api/interaction/confessor-action
-interactionRouter.post("/confessor-action", authenticateJwt, async (req: Request, res: Response) => {
+interactionRouter.post("/confessor-action", authenticateJwt, requireVerified, async (req: Request, res: Response) => {
   try {
-    const { interactionRequestId, action } = req.body;
+    const parsed = parseBody(interactionActionSchema, req, res);
+    if (!parsed) return;
+    const { interactionRequestId, action } = parsed;
     const currentUserId = req.user!.id;
     const userRole = req.user?.role;
 
@@ -210,7 +224,11 @@ interactionRouter.post("/confessor-action", authenticateJwt, async (req: Request
 
     const interaction = await prisma.interactionRequest.findUnique({
       where: { id: interactionRequestId },
-      include: { confessor: true, targetUser: true, confession: true },
+      include: {
+        confessor: { select: publicAuthorSelect },
+        targetUser: { select: publicAuthorSelect },
+        confession: { select: { id: true, content: true } },
+      },
     });
     if (!interaction) {
       return res.status(404).json({ error: "Interaction request not found." });
@@ -294,7 +312,6 @@ interactionRouter.post("/confessor-action", authenticateJwt, async (req: Request
 
     return res.json({ success: true, chatRoomId, status: statusStr });
   } catch (err: any) {
-    console.error("Confessor action error:", err.message);
-    return res.status(500).json({ error: err.message || "Failed to process action." });
+    return sendServerError(res, "interaction_confessor_action", err);
   }
 });

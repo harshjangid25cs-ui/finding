@@ -1,4 +1,16 @@
 import React, { createContext, useContext, useReducer, useEffect, ReactNode } from "react";
+import {
+  getAuthToken,
+  verificationService,
+  realtimeChat,
+  redirectToLoginOnce,
+} from "../services/apiClient";
+import {
+  clearSessionKeys,
+  hydrateAndSanitizeAppState,
+  sanitizeAppStateForStorage,
+} from "../utils/session";
+import { useSmartPoll } from "../hooks/useSmartPoll";
 
 export interface UserProfile {
   secretName: string;
@@ -12,8 +24,10 @@ export interface UserProfile {
   mobile: string;
   email: string;
   bio?: string;
-  password?: string;
   capturedIdImage: string | null;
+  hasIdPhoto?: boolean;
+  isVerifiedBadge?: boolean;
+  verificationStatus?: string;
   isSetupComplete: boolean;
   interests?: string[];
   avatarMemeGif?: string;
@@ -23,6 +37,7 @@ export interface Confession {
   id: string;
   author: string;
   time: string;
+  createdAt?: string;
   content: string;
   likes: number;
   likedByMe: boolean;
@@ -285,18 +300,16 @@ function appReducer(state: AppState, action: AppAction): AppState {
           dob: action.user.dob || "",
           mobile: action.user.mobile || "",
           email: action.user.email || "",
-          capturedIdImage: action.user.capturedIdImage || null,
+          capturedIdImage: null,
+          hasIdPhoto: Boolean((action.user as any).hasIdPhoto),
+          isVerifiedBadge: Boolean(action.user.isVerifiedBadge),
+          verificationStatus: action.user.isVerifiedBadge ? "Approved" : "Pending",
           isSetupComplete: true
         }
       };
     }
     case "LOGOUT": {
-      localStorage.removeItem("accessToken");
-      localStorage.removeItem("user");
-      // Clear all versioned state keys
-      Object.keys(localStorage).forEach(k => {
-        if (k.startsWith("finding_app_state")) localStorage.removeItem(k);
-      });
+      clearSessionKeys(localStorage);
       return initialState;
     }
 
@@ -322,20 +335,83 @@ export function AppProvider({ children }: { children: ReactNode }) {
         localStorage.removeItem(k);
       }
     });
+    // Never hydrate stale user state when there is no usable token
+    if (!getAuthToken()) {
+      clearSessionKeys(localStorage);
+      return initial;
+    }
     const persisted = localStorage.getItem(STATE_KEY);
     if (persisted) {
-      try {
-        return JSON.parse(persisted);
-      } catch (e) {
-        console.error("Failed to parse app state", e);
+      const { state: hydrated, needsRewrite } = hydrateAndSanitizeAppState<AppState>(persisted);
+      if (hydrated) {
+        if (needsRewrite) {
+          localStorage.setItem(STATE_KEY, JSON.stringify(hydrated));
+        }
+        return hydrated;
       }
+      localStorage.removeItem(STATE_KEY);
     }
     return initial;
   });
 
+  // Sync in-memory state when clearSession() runs (401, deactivated, logout)
   useEffect(() => {
-    localStorage.setItem(STATE_KEY, JSON.stringify(state));
+    const onSessionCleared = () => {
+      dispatch({ type: "LOGOUT" });
+    };
+    // Cross-tab logout/session clear sync
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || (e.key === "accessToken" && !e.newValue)) {
+        void realtimeChat.disconnect();
+        dispatch({ type: "LOGOUT" });
+        redirectToLoginOnce("logout");
+      }
+    };
+    window.addEventListener("finding:session-cleared", onSessionCleared);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("finding:session-cleared", onSessionCleared);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!state.user) {
+      localStorage.removeItem(STATE_KEY);
+      return;
+    }
+    // Never persist passwords or raw base64 ID photos in localStorage.
+    const { sanitized } = sanitizeAppStateForStorage(state);
+    localStorage.setItem(STATE_KEY, JSON.stringify(sanitized));
   }, [state]);
+
+  // While verification is pending, re-check on window focus and every 60 seconds.
+  // When approved, clear pending state and notify views/WebSocket without a page reload.
+  // Periodically check verification status while pending (60s ± 20% jitter, pauses when hidden)
+  const shouldPollVerification = Boolean(
+    getAuthToken() && state.user?.isSetupComplete && !state.user?.isVerifiedBadge
+  );
+  useSmartPoll(
+    async (signal) => {
+      const res = await verificationService.getStatus(signal);
+      if (!res) return;
+      dispatch({ type: "SET_USER_FIELD", field: "verificationStatus", value: res.status });
+      if (res.isVerifiedBadge) {
+        dispatch({ type: "SET_USER_FIELD", field: "isVerifiedBadge", value: true });
+        try {
+          const raw = localStorage.getItem("user");
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            parsed.isVerifiedBadge = true;
+            localStorage.setItem("user", JSON.stringify(parsed));
+          }
+        } catch {}
+        window.dispatchEvent(new CustomEvent("finding:verified"));
+      }
+    },
+    60_000,
+    { enabled: shouldPollVerification }
+  );
 
   return <AppContext.Provider value={{ state, dispatch }}>{children}</AppContext.Provider>;
 }

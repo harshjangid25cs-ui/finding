@@ -68,6 +68,7 @@ async function main() {
   process.env.JWT_SECRET = crypto.randomBytes(32).toString("hex");
   process.env.ADMIN_SEED_EMAIL = "sec-test-admin@example.com";
   process.env.ADMIN_SEED_PASSWORD = crypto.randomBytes(18).toString("base64url");
+  process.env.EMAIL_SINK = "";
 
   const { prisma } = await import("../src/prisma");
   const { extractJwtToken, verifyJwtToken, JWT_SECRET } = await import("../src/middleware/auth");

@@ -101,7 +101,46 @@ export function SetupStep3() {
     };
   }, [isScanning, captured]);
 
-  const handleShutterClick = () => {
+  const MAX_DECODED_BYTES = 3.5 * 1024 * 1024;
+  const TARGET_COMPRESSED_BYTES = 300 * 1024;
+  const MAX_DIMENSION_PX = 1600;
+  const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
+
+  const estimateDataUrlBytes = (dataUrl: string): number => {
+    const commaIdx = dataUrl.indexOf(",");
+    if (commaIdx === -1) return 0;
+    const b64 = dataUrl.slice(commaIdx + 1).replace(/\s+/g, "");
+    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+    return Math.floor((b64.length * 3) / 4) - pad;
+  };
+
+  const compressImageDataUrl = (sourceDataUrl: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, MAX_DIMENSION_PX / Math.max(img.width, img.height));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return reject(new Error("Unable to process image."));
+        ctx.drawImage(img, 0, 0, width, height);
+
+        let quality = 0.8;
+        let out = canvas.toDataURL("image/jpeg", quality);
+        while (estimateDataUrlBytes(out) > TARGET_COMPRESSED_BYTES && quality > 0.45) {
+          quality = Math.round((quality - 0.1) * 10) / 10;
+          out = canvas.toDataURL("image/jpeg", quality);
+        }
+        resolve(out);
+      };
+      img.onerror = () => reject(new Error("Selected file could not be read as an image."));
+      img.src = sourceDataUrl;
+    });
+
+  const handleShutterClick = async () => {
     if (captured) {
       setCaptured(false);
       setCapturedImage(null);
@@ -112,13 +151,20 @@ export function SetupStep3() {
     if (cameraActive && videoRef.current) {
       const video = videoRef.current;
       const captureCanvas = document.createElement("canvas");
-      captureCanvas.width = video.videoWidth || 640;
-      captureCanvas.height = video.videoHeight || 480;
+      const rawW = video.videoWidth || 640;
+      const rawH = video.videoHeight || 480;
+      const scale = Math.min(1, MAX_DIMENSION_PX / Math.max(rawW, rawH));
+      captureCanvas.width = Math.max(1, Math.round(rawW * scale));
+      captureCanvas.height = Math.max(1, Math.round(rawH * scale));
       const ctx = captureCanvas.getContext("2d");
       if (ctx) {
         ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
-        const dataUrl = captureCanvas.toDataURL("image/png");
-        setCapturedImage(dataUrl);
+        const compressed = await compressImageDataUrl(captureCanvas.toDataURL("image/jpeg", 0.8));
+        if (estimateDataUrlBytes(compressed) > MAX_DECODED_BYTES) {
+          setErrorMessage("Captured image is too large (max 3.5 MB). Please try again.");
+          return;
+        }
+        setCapturedImage(compressed);
         setCaptured(true);
         setIsScanning(false);
         setErrorMessage("");
@@ -131,19 +177,31 @@ export function SetupStep3() {
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          setCapturedImage(event.target.result as string);
-          setCaptured(true);
-          setIsScanning(false);
-          setErrorMessage("");
-          stopStream();
-        }
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+    if (!ALLOWED_IMAGE_TYPES.has(file.type.toLowerCase())) {
+      setErrorMessage("Please select a JPEG, PNG, or WebP image file.");
+      e.target.value = "";
+      return;
     }
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const rawUrl = event.target?.result as string;
+        const compressed = await compressImageDataUrl(rawUrl);
+        if (estimateDataUrlBytes(compressed) > MAX_DECODED_BYTES) {
+          setErrorMessage("Image is still too large after compression (max 3.5 MB). Please choose a smaller photo.");
+          return;
+        }
+        setCapturedImage(compressed);
+        setCaptured(true);
+        setIsScanning(false);
+        setErrorMessage("");
+        stopStream();
+      } catch (err: any) {
+        setErrorMessage(err?.message || "Invalid image file.");
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleContinue = async () => {
@@ -153,24 +211,38 @@ export function SetupStep3() {
     }
     setErrorMessage("");
     stopStream();
-    dispatch({ type: "SET_USER_FIELD", field: "capturedIdImage", value: capturedImage });
     if (!state.user?.avatarMemeGif) {
       dispatch({ type: "SET_USER_FIELD", field: "avatarMemeGif", value: getRandomMemeCat() });
     }
 
     try {
-      const userState = state.user;
       await apiFetch("/auth/upload-id", {
         method: "POST",
         body: JSON.stringify({
           capturedIdImage: capturedImage,
           studentIdPhotoUrl: capturedImage,
-          email: userState?.email,
-          mysteryName: userState?.secretName || userState?.name,
         }),
       });
+      dispatch({ type: "SET_USER_FIELD", field: "hasIdPhoto", value: true });
+      dispatch({ type: "SET_USER_FIELD", field: "verificationStatus", value: "Pending" });
+      dispatch({ type: "SET_USER_FIELD", field: "isVerifiedBadge", value: false });
+      dispatch({ type: "SET_USER_FIELD", field: "capturedIdImage", value: null });
     } catch (err: any) {
-      console.warn("Backend ID upload call:", err);
+      const msg = String(err?.message || "");
+      if (msg.includes("401") || /unauthorized/i.test(msg)) {
+        setErrorMessage("Please sign in before uploading your student ID photo.");
+        return;
+      }
+      if (msg.includes("413") || /too large|exceeds/i.test(msg)) {
+        setErrorMessage("Image is too large (max 3.5 MB). Please choose a smaller photo.");
+        return;
+      }
+      if (msg.includes("415") || /jpeg|png|webp/i.test(msg)) {
+        setErrorMessage("Only JPEG, PNG, or WebP image files are allowed.");
+        return;
+      }
+      setErrorMessage(msg || "Failed to upload ID photo. Please try again.");
+      return;
     }
 
     dispatch({ type: "COMPLETE_SETUP" });
@@ -310,6 +382,9 @@ export function SetupStep3() {
 
       {/* Footer Action */}
       <div className="mt-6 w-full flex flex-col gap-3">
+        <p className="text-[11px] font-medium text-on-surface-variant text-center bg-surface-container-low border border-outline-variant/50 rounded-xl px-3 py-2">
+          Your student ID photo is used only to verify your enrollment and is permanently deleted within 7 days after review.
+        </p>
         {errorMessage && (
           <p className="text-xs font-bold text-red-500 text-center animate-fade-in bg-red-500/10 py-2.5 px-4 rounded-xl border border-red-500/20">
             {errorMessage}

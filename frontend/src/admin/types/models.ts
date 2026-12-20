@@ -14,6 +14,7 @@ export interface UserProfile {
   mobile: string;
   email: string;
   capturedIdImage: string | null;
+  hasIdPhoto?: boolean;
   isSetupComplete: boolean;
   isVerifiedBadge?: boolean;
 }
@@ -75,12 +76,13 @@ export interface ChatThread {
 
 export interface DashboardStats {
   totalUsers: number;
+  totalConfessions?: number;
   pendingVerifications: number;
   confessionsToday: number;
   openReports: number;
-  systemHealth: string;
+  bannedUsers?: number;
   activeAdmins: number;
-  maintenanceMode: boolean;
+  dbStatus?: string;
 }
 
 export interface StaffAdmin {
@@ -105,10 +107,12 @@ export interface SystemSettings {
 
 export interface AuditLog {
   id: string;
+  actorId?: string | null;
   adminName: string;
   action: string;
+  targetId?: string | null;
   target: string;
   timestamp: string;
-  type: 'security' | 'user' | 'content' | 'system';
+  type: 'security' | 'user' | 'content' | 'moderation' | 'system';
 }
 

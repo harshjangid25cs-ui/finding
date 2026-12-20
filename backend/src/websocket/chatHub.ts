@@ -232,6 +232,26 @@ export function setupChatHub(server: HttpServer) {
   return wss;
 }
 
+export function closeChatHub(): Promise<void> {
+  return new Promise((resolve) => {
+    if (!wss) return resolve();
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, "Server shutting down");
+      } catch {
+        try {
+          client.terminate();
+        } catch {}
+      }
+    }
+    roomSubscribers.clear();
+    userSockets.clear();
+    const current = wss;
+    wss = null;
+    current.close(() => resolve());
+  });
+}
+
 async function handleHubInvocation(
   ws: ExtendedWebSocket,
   target: string,
@@ -334,7 +354,6 @@ async function handleHubInvocation(
       content: message,
       text: message,
       sentAt: new Date().toISOString(),
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
     broadcastToChatRoom(roomId, "ReceiveMessage", payload);
     sendInvocationOk(ws, invocationId);
