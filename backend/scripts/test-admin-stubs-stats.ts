@@ -6,14 +6,16 @@
  * - Admin list routes (/users, /verifications, /confessions, /reports, /chats, /interaction-requests)
  *   return 500 on DB errors instead of swallowing them as 200 empty arrays.
  */
+import crypto from "node:crypto";
+
 process.env.NODE_ENV = "test";
 process.env.EMAIL_SINK = "";
 process.env.TURNSTILE_SECRET_KEY = "";
 process.env.DATABASE_URL = "postgresql://stub:stub@127.0.0.1:5432/stub";
 process.env.DIRECT_URL = process.env.DATABASE_URL;
-process.env.JWT_SECRET = "test-jwt-secret-key-at-least-32-chars-long-012345";
+process.env.JWT_SECRET = crypto.randomBytes(32).toString("hex");
 process.env.ADMIN_SEED_EMAIL = "seed-admin@test.invalid";
-process.env.ADMIN_SEED_PASSWORD = "SeedAdminPassword!123";
+process.env.ADMIN_SEED_PASSWORD = crypto.randomBytes(18).toString("base64url");
 process.env.FRONTEND_ORIGINS = "http://localhost:5173";
 
 import assert from "node:assert/strict";
