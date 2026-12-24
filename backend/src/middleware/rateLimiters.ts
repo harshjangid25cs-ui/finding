@@ -146,3 +146,4 @@ export const commentUserLimiter = makeUserLimiter(FIFTEEN_MIN_MS, 30);
 export const likeUserLimiter = makeUserLimiter(FIFTEEN_MIN_MS, 60);
 export const chatMessageUserLimiter = makeUserLimiter(MIN_MS, 60);
 export const uploadIdUserLimiter = makeUserLimiter(HOUR_MS, 5);
+export const sponsorClaimUserLimiter = makeUserLimiter(FIFTEEN_MIN_MS, 30);

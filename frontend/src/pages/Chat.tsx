@@ -17,7 +17,15 @@ import {
 } from "lucide-react";
 import { useNavigate, useLocation, useParams } from "react-router-dom";
 import { useAppStore, useChats } from "../store/AppContext";
-import { chatService, realtimeChat, apiFetch } from "../services/apiClient";
+import {
+  chatService,
+  realtimeChat,
+  apiFetch,
+  sponsorService,
+  type StudentSponsor,
+} from "../services/apiClient";
+import { SponsorOfferSheet } from "../components/SponsorOfferSheet";
+import { ReadyToMeetSlider, getGenderChatTheme } from "../components/ReadyToMeetSlider";
 
 function mapHubErrorMessage(code?: string): string {
   switch (code) {
@@ -77,7 +85,15 @@ export function Chat() {
   const [hasOlderMessages, setHasOlderMessages] = useState<boolean>(false);
   const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [myReadyToMeet, setMyReadyToMeet] = useState<boolean>(false);
+  const [partnerReadyToMeet, setPartnerReadyToMeet] = useState<boolean>(false);
+  const [isMutualReady, setIsMutualReady] = useState<boolean>(false);
+  const [readyToggling, setReadyToggling] = useState<boolean>(false);
+  const [readyOfferSponsor, setReadyOfferSponsor] = useState<StudentSponsor | null>(null);
+  const dismissedReadyPopupRoomsRef = useRef<Set<string>>(new Set());
+  const prevMutualRef = useRef<boolean>(false);
   const shouldScrollBottomRef = useRef<boolean>(true);
+  const chatTheme = getGenderChatTheme(state.user?.gender);
   const messagesRef = useRef<any[]>([]);
   const lastCursorRef = useRef<string | null>(null);
 
@@ -133,6 +149,23 @@ export function Chat() {
       afterCursor,
       signal
     );
+    try {
+      const roomMeta = await chatService.getRoom(chatId, true, signal);
+      if (roomMeta) {
+        const myReady = Boolean(roomMeta.myReadyToMeet);
+        const partnerReady = Boolean(roomMeta.partnerReadyToMeet);
+        const mutual = Boolean(roomMeta.isMutualReady);
+        setMyReadyToMeet(myReady);
+        setPartnerReadyToMeet(partnerReady);
+        setIsMutualReady(mutual);
+        if (mutual && !prevMutualRef.current && !dismissedReadyPopupRoomsRef.current.has(chatId)) {
+          const active = await sponsorService.getActive(true, signal).catch(() => null);
+          const top = active?.readyToMeet?.[0] ?? null;
+          if (top) setReadyOfferSponsor(top);
+        }
+        prevMutualRef.current = mutual;
+      }
+    } catch {}
     if (!Array.isArray(items) || items.length === 0) return;
     const mapped = items.map((m: any) => ({
       id: m.id || Date.now() + Math.random(),
@@ -218,7 +251,18 @@ export function Chat() {
       return isMe ? "me" : "them";
     };
 
-    // 1. Initial silent load (newest 50 messages in chronological order)
+    // 1. Initial silent load (newest 50 messages in chronological order + room Ready-to-Meet state)
+    chatService.getRoom(chatId, true)
+      .then((roomMeta) => {
+        if (!isMounted || !roomMeta) return;
+        setMyReadyToMeet(Boolean(roomMeta.myReadyToMeet));
+        setPartnerReadyToMeet(Boolean(roomMeta.partnerReadyToMeet));
+        const mutual = Boolean(roomMeta.isMutualReady);
+        setIsMutualReady(mutual);
+        prevMutualRef.current = mutual;
+      })
+      .catch(() => {});
+
     chatService.getMessagesWithMeta(chatId, 50, null, true)
       .then(({ items, nextCursor, hasMore }) => {
         if (isMounted && Array.isArray(items)) {
@@ -303,6 +347,37 @@ export function Chat() {
         onReconnected: () => {
           if (!isMounted) return;
           void runCatchUp();
+        },
+        onReadyToMeetUpdated: (data: any) => {
+          if (!isMounted || !data || String(data.roomId) !== String(chatId)) return;
+          const nextMy = typeof data.myReadyToMeet === "boolean" ? data.myReadyToMeet : undefined;
+          const nextPartner =
+            typeof data.partnerReadyToMeet === "boolean" ? data.partnerReadyToMeet : undefined;
+          const nextMutual = Boolean(data.isMutualReady);
+
+          if (nextMy !== undefined) setMyReadyToMeet(nextMy);
+          if (nextPartner !== undefined) setPartnerReadyToMeet(nextPartner);
+          setIsMutualReady(nextMutual);
+          prevMutualRef.current = nextMutual;
+
+          if (
+            data.justMatched &&
+            chatId &&
+            !dismissedReadyPopupRoomsRef.current.has(chatId)
+          ) {
+            if (data.sponsor) {
+              setReadyOfferSponsor(data.sponsor);
+            } else {
+              void sponsorService
+                .getActive(true)
+                .then((active) => {
+                  if (isMounted && active?.readyToMeet?.[0]) {
+                    setReadyOfferSponsor(active.readyToMeet[0]);
+                  }
+                })
+                .catch(() => {});
+            }
+          }
         },
       }
     );
@@ -614,17 +689,66 @@ export function Chat() {
             </span>
             <div className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-surface z-20" />
           </div>
-          <div className="flex flex-col">
-            <h1 className="text-xl font-bold text-primary tracking-tighter">{partnerName}</h1>
+          <div className="flex flex-col min-w-0">
+            <h1 className="text-lg sm:text-xl font-bold text-primary tracking-tighter truncate">{partnerName}</h1>
             <span className={`text-[10px] font-bold uppercase tracking-widest ${isPartnerTyping ? "text-primary animate-pulse" : "text-on-surface-variant/70"}`}>
               {isPartnerTyping ? "typing..." : partnerStatus}
             </span>
           </div>
         </div>
-        <button className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant active:scale-95 duration-200 cursor-pointer">
+        <button className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant active:scale-95 duration-200 cursor-pointer shrink-0">
           <MoreVertical className="w-6 h-6" />
         </button>
       </header>
+
+      {/* Gender-Themed Sliding Ready-to-Meet Bar (Option 07 Male / Option 09 Female) */}
+      <ReadyToMeetSlider
+        theme={chatTheme}
+        myReadyToMeet={myReadyToMeet}
+        isMutualReady={isMutualReady}
+        disabled={readyToggling || !chatId}
+        onOpenPerk={async () => {
+          const active = await sponsorService.getActive(true).catch(() => null);
+          if (active?.readyToMeet?.[0]) {
+            setReadyOfferSponsor(active.readyToMeet[0]);
+          }
+        }}
+        onToggle={async (nextMy) => {
+          if (!chatId || readyToggling) return;
+          const prevMy = myReadyToMeet;
+          const prevMutual = isMutualReady;
+          setMyReadyToMeet(nextMy);
+          setIsMutualReady(nextMy && partnerReadyToMeet);
+          setReadyToggling(true);
+          setChatError("");
+          try {
+            const res = await chatService.toggleReadyToMeet(chatId, nextMy);
+            const confirmedMy = Boolean(res?.myReadyToMeet);
+            const confirmedPartner = Boolean(res?.partnerReadyToMeet);
+            const confirmedMutual = Boolean(res?.isMutualReady);
+            setMyReadyToMeet(confirmedMy);
+            setPartnerReadyToMeet(confirmedPartner);
+            setIsMutualReady(confirmedMutual);
+            prevMutualRef.current = confirmedMutual;
+            if (res?.justMatched && !dismissedReadyPopupRoomsRef.current.has(chatId)) {
+              if (res?.sponsor) {
+                setReadyOfferSponsor(res.sponsor);
+              } else {
+                const active = await sponsorService.getActive(true).catch(() => null);
+                if (active?.readyToMeet?.[0]) {
+                  setReadyOfferSponsor(active.readyToMeet[0]);
+                }
+              }
+            }
+          } catch {
+            setMyReadyToMeet(prevMy);
+            setIsMutualReady(prevMutual);
+            setChatError("Couldn't update Ready to Meet right now. Please try again.");
+          } finally {
+            setReadyToggling(false);
+          }
+        }}
+      />
 
       <main className="flex-1 overflow-y-auto overflow-x-hidden hide-scrollbar flex flex-col px-4 py-4 gap-4 relative">
         <div className="w-full max-w-md mx-auto mb-1 p-3.5 rounded-xl neo-inset bg-surface-container-low text-center">
@@ -663,9 +787,10 @@ export function Chat() {
             <div
               className={`${
                 msg.sender === "me"
-                  ? "bg-primary text-on-primary rounded-[20px] rounded-bl-[4px] shadow-xs"
+                  ? "text-white rounded-[20px] rounded-bl-[4px] shadow-xs"
                   : "neo-inset bg-surface-container rounded-[20px] rounded-br-[4px] text-on-surface"
               } ${msg.image || msg.fileName ? "p-3" : "px-5 py-3.5"} text-base relative`}
+              style={msg.sender === "me" ? { backgroundColor: chatTheme.primary } : undefined}
             >
               {msg.image && (
                 <div className="rounded-lg overflow-hidden mb-1 relative max-w-xs">
@@ -693,7 +818,9 @@ export function Chat() {
               <span className="text-[10px] font-bold uppercase tracking-widest text-on-surface-variant/60">
                 {msg.time}
               </span>
-              {msg.sender === "me" && <CheckCheck className="w-3.5 h-3.5 text-primary" />}
+              {msg.sender === "me" && (
+                <CheckCheck className="w-3.5 h-3.5" style={{ color: chatTheme.primary }} />
+              )}
             </div>
           </div>
         ))}
@@ -815,12 +942,24 @@ export function Chat() {
           <button
             type="submit"
             disabled={cooldownSec > 0}
-            className="w-11 h-11 shrink-0 flex items-center justify-center rounded-[40%_60%_70%_30%/40%_50%_60%_50%] bg-primary text-on-primary shadow-xs hover:opacity-90 transition-opacity active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-11 h-11 shrink-0 flex items-center justify-center rounded-[40%_60%_70%_30%/40%_50%_60%_50%] text-white shadow-xs hover:opacity-90 transition-opacity active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            style={{ backgroundColor: chatTheme.primary }}
           >
             <Send className="w-5 h-5" />
           </button>
         </form>
       </footer>
+
+      {/* Ready-to-Meet Sponsor Offer Bottom Sheet */}
+      <SponsorOfferSheet
+        sponsor={readyOfferSponsor}
+        chatRoomId={chatId || null}
+        onClose={() => {
+          if (chatId) dismissedReadyPopupRoomsRef.current.add(chatId);
+          setReadyOfferSponsor(null);
+        }}
+        onSponsorUpdated={(updated) => setReadyOfferSponsor(updated)}
+      />
     </div>
   );
 }

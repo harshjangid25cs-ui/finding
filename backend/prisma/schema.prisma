@@ -48,6 +48,7 @@ model User {
   reportsFiled         Report[]              @relation("Reporter")
   reportsReceived      Report[]              @relation("ReportedUser")
   verifications        StudentVerification[]
+  sponsorClaims        SponsorClaim[]
 
   // Serves /api/discover and admin active-user list/stats sorted by createdAt
   @@index([isActive, createdAt])
@@ -142,9 +143,13 @@ model ChatRoom {
   user2Id              String
   user2                User                @relation("User2", fields: [user2Id], references: [id], onDelete: Cascade)
   isActive             Boolean             @default(true)
+  user1ReadyToMeet     Boolean             @default(false)
+  user2ReadyToMeet     Boolean             @default(false)
+  readyMatchedAt       DateTime?
   createdAt            DateTime            @default(now())
 
-  messages ChatMessage[]
+  messages      ChatMessage[]
+  sponsorClaims SponsorClaim[]
 
   // Serves GET /api/chatroom list for user1 and user2
   @@index([user1Id, createdAt])
@@ -252,4 +257,54 @@ model AuditLog {
   timestamp DateTime @default(now())
 
   @@index([timestamp])
+}
+
+model SponsorCampaign {
+  id                String         @id @default(uuid())
+  sponsorName       String
+  locationSubtitle  String         @default("")
+  bannerMessage     String
+  popupTitle        String
+  popupSubtitle     String         @default("")
+  offerDescription  String         @db.Text
+  iconEmojiOrUrl    String?
+  bgColor           String         @default("#FFF8F0")
+  textColor         String         @default("#2B1E1A")
+  accentColor       String         @default("#6B3E2E")
+  couponCode        String?
+  discountLabel     String         @default("")
+  maxClaims         Int?
+  claimedCount      Int            @default(0)
+  directionsUrl     String?        @db.Text
+  showDirections    Boolean        @default(true)
+  websiteUrl        String?        @db.Text
+  showWebsite       Boolean        @default(false)
+  showInStickyBar   Boolean        @default(true)
+  showInFeed        Boolean        @default(true)
+  feedInterval      Int            @default(3)
+  showInReadyToMeet Boolean        @default(true)
+  priority          Int            @default(0)
+  isActive          Boolean        @default(true)
+  startsAt          DateTime?
+  endsAt            DateTime?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  claims SponsorClaim[]
+
+  @@index([isActive, priority])
+}
+
+model SponsorClaim {
+  id         String          @id @default(uuid())
+  campaignId String
+  campaign   SponsorCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chatRoomId String?
+  chatRoom   ChatRoom?       @relation(fields: [chatRoomId], references: [id], onDelete: SetNull)
+  claimedAt  DateTime        @default(now())
+
+  @@unique([campaignId, userId])
+  @@index([userId])
 }

@@ -2,10 +2,11 @@ import { Heart, MessageCircle, Search, X, User, Sparkles, Building2, Laptop, Che
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { useConfessions, useAppStore, useUser } from "../store/AppContext";
-import { confessionService, interactionService, apiFetch } from "../services/apiClient";
+import { confessionService, interactionService, apiFetch, sponsorService, type StudentSponsor } from "../services/apiClient";
 import { MEME_CAT_GIFS } from "../utils/memeCats";
 import { UserProfileModal } from "../components/UserProfileModal";
 import { VerificationPendingBanner } from "../components/VerificationPendingBanner";
+import { SponsorOfferSheet } from "../components/SponsorOfferSheet";
 import { formatRelativeIst, formatFullIst, useNowTick } from "../utils/time";
 import { useSmartPoll } from "../hooks/useSmartPoll";
 
@@ -35,6 +36,9 @@ export function Feed() {
   const [hasMore, setHasMore] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [profileModalUser, setProfileModalUser] = useState<any>(null);
+  const [stickySponsors, setStickySponsors] = useState<StudentSponsor[]>([]);
+  const [inFeedSponsors, setInFeedSponsors] = useState<StudentSponsor[]>([]);
+  const [selectedSponsor, setSelectedSponsor] = useState<StudentSponsor | null>(null);
   const confessionsRef = React.useRef(confessions);
   confessionsRef.current = confessions;
 
@@ -133,6 +137,45 @@ export function Feed() {
   useSmartPoll((signal) => fetchLiveFeed(false, false, signal), 45_000, {
     runImmediately: false,
   });
+
+  // Load active campus sponsors (sticky marquee + inline feed cards)
+  const fetchSponsors = React.useCallback(async (signal?: AbortSignal) => {
+    try {
+      const data = await sponsorService.getActive(true, signal);
+      setStickySponsors(Array.isArray(data?.stickyBar) ? data.stickyBar : []);
+      setInFeedSponsors(Array.isArray(data?.inFeed) ? data.inFeed : []);
+    } catch {
+      // Non-fatal: feed remains functional if sponsors fail to load
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!user?.isSetupComplete) return;
+    const ctrl = new AbortController();
+    void fetchSponsors(ctrl.signal);
+    return () => ctrl.abort();
+  }, [user?.isSetupComplete, fetchSponsors]);
+
+  useSmartPoll(fetchSponsors, 60_000, { enabled: Boolean(user?.isSetupComplete), runImmediately: false });
+
+  const handleSponsorUpdated = (updated: StudentSponsor) => {
+    setStickySponsors((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    setInFeedSponsors((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    setSelectedSponsor((prev) => (prev?.id === updated.id ? updated : prev));
+  };
+
+  const getInlineSponsorAfterIndex = (index: number): StudentSponsor | null => {
+    if (inFeedSponsors.length === 0) return null;
+    const position = index + 1;
+    const matching = inFeedSponsors.filter((s) => {
+      const interval = Math.max(1, s.feedInterval || 3);
+      return position % interval === 0;
+    });
+    if (matching.length === 0) return null;
+    const primary = matching[0];
+    const cycle = Math.floor(position / Math.max(1, primary.feedInterval || 3)) - 1;
+    return matching[cycle % matching.length];
+  };
 
   // Live user search via API
   useEffect(() => {
@@ -275,6 +318,74 @@ export function Feed() {
         </div>
       </div>
 
+      {/* ─── STICKY ROTATING CAMPUS PERKS MARQUEE ─── */}
+      {stickySponsors.length > 0 && (
+        <div
+          className="sticky top-0 z-20 -mx-1 px-2 py-2 bg-surface/95 backdrop-blur-md border-y border-outline-variant/60 sponsor-marquee-wrapper overflow-hidden"
+          aria-label="Campus Perks"
+        >
+          <div className="flex items-center gap-2 overflow-hidden">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-primary bg-primary/10 px-2.5 py-1 rounded-full shrink-0 flex items-center gap-1">
+              <Sparkles className="w-3 h-3" /> Campus Perks
+            </span>
+            <div className="flex-1 min-w-0 overflow-hidden">
+              <div className="sponsor-marquee-track items-center gap-2.5">
+                {stickySponsors.map((sp) => (
+                  <button
+                    key={`perk-a-${sp.id}`}
+                    type="button"
+                    onClick={() => setSelectedSponsor(sp)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border shadow-2xs shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+                    style={{
+                      backgroundColor: sp.bgColor,
+                      color: sp.textColor,
+                      borderColor: sp.accentColor,
+                    }}
+                  >
+                    <span>{sp.iconEmojiOrUrl && !sp.iconEmojiOrUrl.startsWith("http") ? sp.iconEmojiOrUrl : "🎁"}</span>
+                    <span>{sp.sponsorName}</span>
+                    {sp.discountLabel && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full text-[10px] text-white"
+                        style={{ backgroundColor: sp.accentColor }}
+                      >
+                        {sp.discountLabel}
+                      </span>
+                    )}
+                  </button>
+                ))}
+                {stickySponsors.map((sp) => (
+                  <button
+                    key={`perk-b-${sp.id}`}
+                    type="button"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    onClick={() => setSelectedSponsor(sp)}
+                    className="sponsor-marquee-duplicate inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border shadow-2xs shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+                    style={{
+                      backgroundColor: sp.bgColor,
+                      color: sp.textColor,
+                      borderColor: sp.accentColor,
+                    }}
+                  >
+                    <span>{sp.iconEmojiOrUrl && !sp.iconEmojiOrUrl.startsWith("http") ? sp.iconEmojiOrUrl : "🎁"}</span>
+                    <span>{sp.sponsorName}</span>
+                    {sp.discountLabel && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full text-[10px] text-white"
+                        style={{ backgroundColor: sp.accentColor }}
+                      >
+                        {sp.discountLabel}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ─── CONFESSIONS LIST ─── */}
       {user && !user.isVerifiedBadge && (
         <div className="mb-4">
@@ -309,24 +420,66 @@ export function Feed() {
         </div>
       ) : (
         <div className="space-y-4">
-          {filteredConfessions.map((confession) => (
-            <ConfessionCard
-              key={confession.id}
-              id={confession.id}
-              author={confession.author}
-              time={confession.time}
-              createdAt={confession.createdAt}
-              nowMs={nowMs}
-              content={confession.content}
-              likes={confession.likes}
-              likedByMe={confession.likedByMe}
-              isRequested={confession.isRequested}
-              authorCollege={confession.authorCollege}
-              authorBranch={confession.authorBranch}
-              authorYear={confession.authorYear}
-              onOpenProfile={(authorData) => setProfileModalUser(authorData)}
-            />
-          ))}
+          {filteredConfessions.map((confession, idx) => {
+            const inlineSponsor = getInlineSponsorAfterIndex(idx);
+            return (
+              <React.Fragment key={confession.id}>
+                <ConfessionCard
+                  id={confession.id}
+                  author={confession.author}
+                  time={confession.time}
+                  createdAt={confession.createdAt}
+                  nowMs={nowMs}
+                  content={confession.content}
+                  likes={confession.likes}
+                  likedByMe={confession.likedByMe}
+                  isRequested={confession.isRequested}
+                  authorCollege={confession.authorCollege}
+                  authorBranch={confession.authorBranch}
+                  authorYear={confession.authorYear}
+                  onOpenProfile={(authorData) => setProfileModalUser(authorData)}
+                />
+                {inlineSponsor && (
+                  <button
+                    key={`sponsor-${inlineSponsor.id}-after-${confession.id}`}
+                    type="button"
+                    onClick={() => setSelectedSponsor(inlineSponsor)}
+                    className="w-full text-left p-4 rounded-2xl border-l-4 shadow-xs transition-transform active:scale-[0.99] cursor-pointer block"
+                    style={{
+                      backgroundColor: inlineSponsor.bgColor,
+                      color: inlineSponsor.textColor,
+                      borderLeftColor: inlineSponsor.accentColor,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="text-lg shrink-0">
+                          {inlineSponsor.iconEmojiOrUrl && !inlineSponsor.iconEmojiOrUrl.startsWith("http")
+                            ? inlineSponsor.iconEmojiOrUrl
+                            : "🎁"}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold truncate">{inlineSponsor.sponsorName}</p>
+                          {inlineSponsor.locationSubtitle && (
+                            <p className="text-[10px] opacity-75 truncate">
+                              {inlineSponsor.locationSubtitle}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <span
+                        className="text-[10px] font-bold px-2.5 py-0.5 rounded-full text-white shrink-0"
+                        style={{ backgroundColor: inlineSponsor.accentColor }}
+                      >
+                        {inlineSponsor.discountLabel || "Campus Perk"}
+                      </span>
+                    </div>
+                    <p className="text-xs font-medium mt-2 opacity-95">{inlineSponsor.bannerMessage}</p>
+                  </button>
+                )}
+              </React.Fragment>
+            );
+          })}
           {hasMore && (
             <div className="flex justify-center pt-2">
               <button
@@ -354,6 +507,13 @@ export function Feed() {
           }}
         />
       )}
+
+      {/* Unified Sponsor Offer Bottom Sheet */}
+      <SponsorOfferSheet
+        sponsor={selectedSponsor}
+        onClose={() => setSelectedSponsor(null)}
+        onSponsorUpdated={handleSponsorUpdated}
+      />
     </div>
   );
 }

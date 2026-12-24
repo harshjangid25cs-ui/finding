@@ -11,6 +11,7 @@ import Chats from './pages/Chats';
 import Settings from './pages/Settings';
 import Verifications from './pages/Verifications';
 import Staff from './pages/Staff';
+import Sponsorships from './pages/Sponsorships';
 
 const AdminProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const { isAuthenticated, loading, authError, retryAuth, logout } = useAuth();
@@ -70,6 +71,7 @@ export function AdminModule() {
           <Route path="requests" element={<Requests />} />
           <Route path="chats" element={<Chats />} />
           <Route path="verifications" element={<Verifications />} />
+          <Route path="sponsorships" element={<Sponsorships />} />
           <Route path="staff" element={<Staff />} />
           <Route path="settings" element={<Settings />} />
         </Route>

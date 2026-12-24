@@ -23,6 +23,10 @@ export function isAdminRole(role?: string): boolean {
   return role === "Admin" || role === "Super Admin";
 }
 
+export function isSuperAdminRole(role?: string): boolean {
+  return role === "Super Admin";
+}
+
 export function isVerifiedOrAdmin(user?: AuthenticatedUser): boolean {
   if (!user) return false;
   return isAdminRole(user.role) || user.isVerified === true;
@@ -194,6 +198,15 @@ export const requireAdmin = (req: Request, res: Response, next: NextFunction) =>
       return next();
     }
     return res.status(403).json({ error: "Forbidden. Admin access required." });
+  });
+};
+
+export const requireSuperAdmin = (req: Request, res: Response, next: NextFunction) => {
+  authenticateJwt(req, res, () => {
+    if (req.user && isSuperAdminRole(req.user.role)) {
+      return next();
+    }
+    return res.status(403).json({ error: "Forbidden. Super Admin access required." });
   });
 };
 

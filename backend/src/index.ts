@@ -26,6 +26,7 @@ import { verificationRouter } from "./routes/verification.routes";
 import { profileRouter } from "./routes/profile.routes";
 import { notificationRouter } from "./routes/notification.routes";
 import { discoverRouter } from "./routes/discover.routes";
+import { sponsorRouter } from "./routes/sponsor.routes";
 import { prisma } from "./prisma";
 
 const app = express();
@@ -238,6 +239,7 @@ app.use("/api/verification", verificationRouter);
 app.use("/api/profile", profileRouter);
 app.use("/api/notifications", notificationRouter);
 app.use("/api/discover", discoverRouter);
+app.use("/api/sponsors", sponsorRouter);
 
 // Health check
 app.get("/api/health", (req: Request, res: Response) => {

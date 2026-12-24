@@ -18,7 +18,8 @@
     "test:time": "tsx scripts/check-time-format.ts",
     "test:poll": "tsx scripts/check-smart-poll.ts",
     "test:w01": "tsx scripts/check-w01-password.ts",
-    "test:admin-auth": "tsx scripts/check-admin-auth.ts"
+    "test:admin-auth": "tsx scripts/check-admin-auth.ts",
+    "test:sponsorships": "tsx scripts/check-sponsorships-ui.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

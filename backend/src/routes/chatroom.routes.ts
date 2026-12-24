@@ -1,12 +1,13 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
 import { authenticateJwt, requireVerified } from "../middleware/auth";
-import { broadcastToChatRoom } from "../websocket/chatHub";
+import { broadcastToChatRoom, emitToUser } from "../websocket/chatHub";
 import { getAuthorizedChatRoom } from "../services/chatRoomAuth";
+import { getTopReadyToMeetSponsor } from "../services/sponsorService";
 import { publicAuthorSelect } from "../db/userSelects";
 import { sendServerError, logSafeError } from "../utils/errorHandler";
 import { authIpSafetyLimiter, chatMessageUserLimiter } from "../middleware/rateLimiters";
-import { parseBody, chatMessageSchema } from "../validation/schemas";
+import { parseBody, chatMessageSchema, readyToMeetToggleSchema } from "../validation/schemas";
 
 export const chatRoomRouter = Router();
 
@@ -37,6 +38,12 @@ chatRoomRouter.get("/", authenticateJwt, requireVerified, async (req: Request, r
       const lastMsg = r.messages[0];
       const lastActiveTime = lastMsg ? new Date(lastMsg.sentAt).getTime() : new Date(r.createdAt).getTime();
 
+      const user1Ready = Boolean(r.user1ReadyToMeet);
+      const user2Ready = Boolean(r.user2ReadyToMeet);
+      const myReadyToMeet = isUser1 ? user1Ready : user2Ready;
+      const partnerReadyToMeet = isUser1 ? user2Ready : user1Ready;
+      const isMutualReady = user1Ready && user2Ready;
+
       return {
         id: r.id,
         partnerId: partner?.id,
@@ -50,6 +57,10 @@ chatRoomRouter.get("/", authenticateJwt, requireVerified, async (req: Request, r
         lastActiveTime,
         unread: lastMsg ? (!lastMsg.isRead && lastMsg.senderId !== userId) : false,
         isActive: r.isActive,
+        myReadyToMeet,
+        partnerReadyToMeet,
+        isMutualReady,
+        readyMatchedAt: r.readyMatchedAt ? new Date(r.readyMatchedAt).toISOString() : null,
         createdAt: r.createdAt.toISOString(),
         user1: { id: r.user1Id, name: r.user1?.anonymousUsername },
         user2: { id: r.user2Id, name: r.user2?.anonymousUsername },
@@ -93,6 +104,11 @@ chatRoomRouter.get("/:id", authenticateJwt, requireVerified, async (req: Request
     const isUser1 = room.user1Id === currentUserId;
     const partner = isUser1 ? room.user2 : room.user1;
     const partnerName = partner?.anonymousUsername || (isUser1 ? "Student 2" : "Student 1");
+    const user1Ready = Boolean(room.user1ReadyToMeet);
+    const user2Ready = Boolean(room.user2ReadyToMeet);
+    const myReadyToMeet = isUser1 ? user1Ready : user2Ready;
+    const partnerReadyToMeet = isUser1 ? user2Ready : user1Ready;
+    const isMutualReady = user1Ready && user2Ready;
 
     return res.json({
       id: room.id,
@@ -101,6 +117,11 @@ chatRoomRouter.get("/:id", authenticateJwt, requireVerified, async (req: Request
       name: partnerName,
       status: "Online",
       letter: partnerName ? partnerName.charAt(0).toUpperCase() : "A",
+      isActive: room.isActive,
+      myReadyToMeet,
+      partnerReadyToMeet,
+      isMutualReady,
+      readyMatchedAt: room.readyMatchedAt ? new Date(room.readyMatchedAt).toISOString() : null,
       user1: { id: room.user1Id, name: room.user1?.anonymousUsername },
       user2: { id: room.user2Id, name: room.user2?.anonymousUsername },
     });
@@ -232,6 +253,19 @@ chatRoomRouter.get("/:id/messages", authenticateJwt, requireVerified, async (req
       }
     }
 
+    const roomFlags = await prisma.chatRoom.findUnique({
+      where: { id: chatRoomId },
+      select: { user1Id: true, user1ReadyToMeet: true, user2ReadyToMeet: true },
+    });
+    if (roomFlags) {
+      const isUser1 = roomFlags.user1Id === currentUserId;
+      const u1Ready = Boolean(roomFlags.user1ReadyToMeet);
+      const u2Ready = Boolean(roomFlags.user2ReadyToMeet);
+      res.setHeader("X-My-Ready-To-Meet", (isUser1 ? u1Ready : u2Ready) ? "true" : "false");
+      res.setHeader("X-Partner-Ready-To-Meet", (isUser1 ? u2Ready : u1Ready) ? "true" : "false");
+      res.setHeader("X-Mutual-Ready", u1Ready && u2Ready ? "true" : "false");
+    }
+
     res.setHeader("X-Has-More", hasMore ? "true" : "false");
     if (nextCursor) {
       res.setHeader("X-Next-Cursor", nextCursor);
@@ -321,4 +355,135 @@ chatRoomRouter.post("/:id/messages", authIpSafetyLimiter, authenticateJwt, requi
     return sendServerError(res, "chatroom_send_message", err);
   }
 });
+
+// PATCH /api/chatroom/:id/ready-to-meet — per-participant mutual Ready-to-Meet toggle
+chatRoomRouter.patch(
+  "/:id/ready-to-meet",
+  authIpSafetyLimiter,
+  authenticateJwt,
+  requireVerified,
+  async (req: Request, res: Response) => {
+    try {
+      const chatRoomId = String(req.params.id);
+      const userId = req.user!.id;
+      const parsed = parseBody(readyToMeetToggleSchema, req, res);
+      if (!parsed) return;
+
+      const authResult = await getAuthorizedChatRoom(chatRoomId, req.user!);
+      if (!authResult.ok) {
+        if (authResult.reason === "not_found") {
+          return res.status(404).json({ error: "Chat room not found." });
+        }
+        if (authResult.reason === "inactive") {
+          return res.status(403).json({ error: "Chat room is frozen." });
+        }
+        return res.status(403).json({ error: "Forbidden. You are not a participant in this room." });
+      }
+
+      const room = await prisma.chatRoom.findUnique({
+        where: { id: chatRoomId },
+        select: {
+          id: true,
+          user1Id: true,
+          user2Id: true,
+          isActive: true,
+          user1ReadyToMeet: true,
+          user2ReadyToMeet: true,
+          readyMatchedAt: true,
+        },
+      });
+      if (!room) {
+        return res.status(404).json({ error: "Chat room not found." });
+      }
+
+      const isUser1 = room.user1Id === userId;
+      const isUser2 = room.user2Id === userId;
+      if (!isUser1 && !isUser2) {
+        return res.status(403).json({ error: "Forbidden. Only room participants can toggle Ready to Meet." });
+      }
+
+      const wasMutual = Boolean(room.user1ReadyToMeet && room.user2ReadyToMeet);
+      const nextUser1Ready = isUser1 ? parsed.ready : Boolean(room.user1ReadyToMeet);
+      const nextUser2Ready = isUser2 ? parsed.ready : Boolean(room.user2ReadyToMeet);
+      const isMutualReady = nextUser1Ready && nextUser2Ready;
+      const justMatched = !wasMutual && isMutualReady;
+
+      const updateData: Record<string, any> = isUser1
+        ? { user1ReadyToMeet: parsed.ready }
+        : { user2ReadyToMeet: parsed.ready };
+      if (justMatched) {
+        updateData.readyMatchedAt = new Date();
+      }
+
+      const updated = await prisma.chatRoom.update({
+        where: { id: room.id },
+        data: updateData,
+        select: {
+          id: true,
+          user1Id: true,
+          user2Id: true,
+          user1ReadyToMeet: true,
+          user2ReadyToMeet: true,
+          readyMatchedAt: true,
+        },
+      });
+
+      const finalU1 = Boolean(updated.user1ReadyToMeet);
+      const finalU2 = Boolean(updated.user2ReadyToMeet);
+      const finalMutual = finalU1 && finalU2;
+      const matchedAtIso = updated.readyMatchedAt ? updated.readyMatchedAt.toISOString() : null;
+
+      let sponsorForCaller: any = null;
+      let sponsorForPartner: any = null;
+      if (justMatched) {
+        const partnerId = isUser1 ? updated.user2Id : updated.user1Id;
+        [sponsorForCaller, sponsorForPartner] = await Promise.all([
+          getTopReadyToMeetSponsor(userId),
+          getTopReadyToMeetSponsor(partnerId),
+        ]);
+      }
+
+      try {
+        const callerSponsor = isUser1 ? sponsorForCaller : sponsorForPartner;
+        const partnerSponsor = isUser1 ? sponsorForPartner : sponsorForCaller;
+
+        emitToUser(updated.user1Id, "ReadyToMeetUpdated", {
+          roomId: updated.id,
+          user1Ready: finalU1,
+          user2Ready: finalU2,
+          myReadyToMeet: finalU1,
+          partnerReadyToMeet: finalU2,
+          isMutualReady: finalMutual,
+          justMatched,
+          readyMatchedAt: matchedAtIso,
+          ...(justMatched && callerSponsor ? { sponsor: callerSponsor } : {}),
+        });
+
+        emitToUser(updated.user2Id, "ReadyToMeetUpdated", {
+          roomId: updated.id,
+          user1Ready: finalU1,
+          user2Ready: finalU2,
+          myReadyToMeet: finalU2,
+          partnerReadyToMeet: finalU1,
+          isMutualReady: finalMutual,
+          justMatched,
+          readyMatchedAt: matchedAtIso,
+          ...(justMatched && partnerSponsor ? { sponsor: partnerSponsor } : {}),
+        });
+      } catch (_) {}
+
+      return res.json({
+        roomId: updated.id,
+        myReadyToMeet: isUser1 ? finalU1 : finalU2,
+        partnerReadyToMeet: isUser1 ? finalU2 : finalU1,
+        isMutualReady: finalMutual,
+        justMatched,
+        readyMatchedAt: matchedAtIso,
+        ...(justMatched && sponsorForCaller ? { sponsor: sponsorForCaller } : {}),
+      });
+    } catch (err: any) {
+      return sendServerError(res, "chatroom_ready_to_meet", err);
+    }
+  }
+);
 

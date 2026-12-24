@@ -116,3 +116,36 @@ export interface AuditLog {
   type: 'security' | 'user' | 'content' | 'moderation' | 'system';
 }
 
+export interface SponsorCampaign {
+  id: string;
+  sponsorName: string;
+  locationSubtitle: string;
+  bannerMessage: string;
+  popupTitle: string;
+  popupSubtitle: string;
+  offerDescription: string;
+  iconEmojiOrUrl: string | null;
+  bgColor: string;
+  textColor: string;
+  accentColor: string;
+  couponCode: string | null;
+  discountLabel: string;
+  maxClaims: number | null;
+  claimedCount: number;
+  totalClaimRows?: number;
+  directionsUrl: string | null;
+  showDirections: boolean;
+  websiteUrl: string | null;
+  showWebsite: boolean;
+  showInStickyBar: boolean;
+  showInFeed: boolean;
+  feedInterval: number;
+  showInReadyToMeet: boolean;
+  priority: number;
+  isActive: boolean;
+  startsAt: string | null;
+  endsAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+

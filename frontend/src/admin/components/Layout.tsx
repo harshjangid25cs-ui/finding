@@ -4,7 +4,7 @@ import { useAuth } from '../store/AuthContext';
 import { api } from '../services/api';
 import {
   LayoutDashboard, Users, MessageSquare, ShieldAlert,
-  Settings, LogOut, MessageCircleHeart, UserCog, FileSearch, Clock
+  Settings, LogOut, MessageCircleHeart, UserCog, FileSearch, Clock, Megaphone
 } from 'lucide-react';
 import { formatClockIst } from '../../utils/time';
 import { useSmartPoll } from '../../hooks/useSmartPoll';
@@ -42,6 +42,7 @@ export default function Layout() {
     { to: '/admin/verifications', icon: FileSearch, label: 'Verifications', badge: stats?.pendingVerifications, badgeColor: 'bg-amber-500 text-white' },
     // Super Admin only
     ...(isSuperAdmin ? [
+      { to: '/admin/sponsorships', icon: Megaphone, label: 'Sponsorships' },
       { to: '/admin/staff', icon: UserCog, label: 'Staff Management' },
       { to: '/admin/settings', icon: Settings, label: 'Settings' },
     ] : []),

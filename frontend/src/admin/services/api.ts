@@ -7,6 +7,7 @@ import {
   StaffAdmin,
   SystemSettings,
   AuditLog,
+  SponsorCampaign,
 } from '../types/models';
 import { ADMIN_API_BASE_URL } from '../../config/api';
 
@@ -437,6 +438,50 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
         { headers: getDefaultHeaders(getStore()) },
         'Failed to load audit logs'
       );
+    },
+
+    getSponsors: async (): Promise<SponsorCampaign[]> => {
+      const data = await requestJson<{ campaigns: SponsorCampaign[] }>(
+        `${BASE_URL}/sponsors`,
+        { headers: getDefaultHeaders(getStore()) },
+        'Failed to load sponsorships'
+      );
+      return Array.isArray(data.campaigns) ? data.campaigns : [];
+    },
+
+    createSponsor: async (payload: Partial<SponsorCampaign>): Promise<SponsorCampaign> => {
+      const data = await requestJson<{ campaign: SponsorCampaign }>(
+        `${BASE_URL}/sponsors`,
+        { method: 'POST', headers: getDefaultHeaders(getStore()), body: JSON.stringify(payload) },
+        'Failed to create sponsor campaign'
+      );
+      return data.campaign;
+    },
+
+    updateSponsor: async (id: string, payload: Partial<SponsorCampaign>): Promise<SponsorCampaign> => {
+      const data = await requestJson<{ campaign: SponsorCampaign }>(
+        `${BASE_URL}/sponsors/${encodeURIComponent(id)}`,
+        { method: 'PATCH', headers: getDefaultHeaders(getStore()), body: JSON.stringify(payload) },
+        'Failed to update sponsor campaign'
+      );
+      return data.campaign;
+    },
+
+    deleteSponsor: async (id: string): Promise<void> => {
+      await requestJson(
+        `${BASE_URL}/sponsors/${encodeURIComponent(id)}`,
+        { method: 'DELETE', headers: getDefaultHeaders(getStore()) },
+        'Failed to delete sponsor campaign'
+      );
+    },
+
+    resetSponsorClaims: async (id: string): Promise<SponsorCampaign> => {
+      const data = await requestJson<{ campaign: SponsorCampaign }>(
+        `${BASE_URL}/sponsors/${encodeURIComponent(id)}/reset-claims`,
+        { method: 'POST', headers: getDefaultHeaders(getStore()) },
+        'Failed to reset sponsor claims'
+      );
+      return data.campaign;
     },
   };
 }

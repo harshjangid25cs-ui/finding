@@ -23,7 +23,14 @@ export function createCorsOptions(): CorsOptions {
     // Auth uses Authorization: Bearer headers only (no cookies).
     credentials: false,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    exposedHeaders: ["X-Next-Cursor", "X-Has-More", "Retry-After"],
+    exposedHeaders: [
+      "X-Next-Cursor",
+      "X-Has-More",
+      "Retry-After",
+      "X-My-Ready-To-Meet",
+      "X-Partner-Ready-To-Meet",
+      "X-Mutual-Ready",
+    ],
     allowedHeaders: [
       "Content-Type",
       "Authorization",

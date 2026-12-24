@@ -119,6 +119,35 @@
     animation: progress-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
     transform-origin: 0% 50%;
   }
+
+  @keyframes sponsor-marquee-ltr {
+    0% { transform: translateX(-50%); }
+    100% { transform: translateX(0%); }
+  }
+
+  .sponsor-marquee-track {
+    display: flex;
+    width: max-content;
+    will-change: transform;
+    animation: sponsor-marquee-ltr 24s linear infinite;
+  }
+
+  .sponsor-marquee-wrapper:hover .sponsor-marquee-track,
+  .sponsor-marquee-wrapper:active .sponsor-marquee-track,
+  .sponsor-marquee-wrapper:focus-within .sponsor-marquee-track {
+    animation-play-state: paused;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sponsor-marquee-track {
+      animation: none;
+      width: 100%;
+      flex-wrap: wrap;
+    }
+    .sponsor-marquee-duplicate {
+      display: none;
+    }
+  }
 }
 
 

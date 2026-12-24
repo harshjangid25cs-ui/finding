@@ -464,6 +464,68 @@ export const chatService = {
       silent,
     });
   },
+
+  getRoom: async (chatRoomId: string, silent = true, signal?: AbortSignal) => {
+    return apiFetch(`/chatroom/${chatRoomId}`, { silent, signal });
+  },
+
+  toggleReadyToMeet: async (chatRoomId: string, ready: boolean) => {
+    return apiFetch(`/chatroom/${chatRoomId}/ready-to-meet`, {
+      method: "PATCH",
+      body: JSON.stringify({ ready }),
+      silent: true,
+    });
+  },
+};
+
+export interface StudentSponsor {
+  id: string;
+  sponsorName: string;
+  locationSubtitle: string;
+  bannerMessage: string;
+  popupTitle: string;
+  popupSubtitle: string;
+  offerDescription: string;
+  iconEmojiOrUrl: string | null;
+  bgColor: string;
+  textColor: string;
+  accentColor: string;
+  couponCode: string | null;
+  couponExhausted: boolean;
+  claimedByMe: boolean;
+  discountLabel: string;
+  maxClaims: number | null;
+  claimedCount: number;
+  directionsUrl: string | null;
+  showDirections: boolean;
+  websiteUrl: string | null;
+  showWebsite: boolean;
+  showInStickyBar: boolean;
+  showInFeed: boolean;
+  feedInterval: number;
+  showInReadyToMeet: boolean;
+  priority: number;
+}
+
+export interface ActiveSponsorsResponse {
+  stickyBar: StudentSponsor[];
+  inFeed: StudentSponsor[];
+  readyToMeet: StudentSponsor[];
+  campaigns: StudentSponsor[];
+}
+
+export const sponsorService = {
+  getActive: async (silent = true, signal?: AbortSignal): Promise<ActiveSponsorsResponse> => {
+    return apiFetch("/sponsors/active", { silent, signal });
+  },
+
+  claim: async (campaignId: string, chatRoomId?: string | null) => {
+    return apiFetch(`/sponsors/${encodeURIComponent(campaignId)}/claim`, {
+      method: "POST",
+      body: JSON.stringify(chatRoomId ? { chatRoomId } : {}),
+      silent: true,
+    });
+  },
 };
 
 const HUB_URL = CHAT_HUB_URL;
@@ -486,6 +548,7 @@ class RealtimeChatClient {
       onConnected?: () => void;
       onDisconnected?: () => void;
       onReconnected?: () => void;
+      onReadyToMeetUpdated?: (data: any) => void;
     }
   ) {
     try {
@@ -540,6 +603,10 @@ class RealtimeChatClient {
       this.connection.on("HubError", (err: any) => {
         console.warn("Realtime chat error:", err?.code || "ERROR");
         if (onHubError) onHubError(err);
+      });
+
+      this.connection.on("ReadyToMeetUpdated", (data: any) => {
+        callbacks?.onReadyToMeetUpdated?.(data);
       });
 
       this.connection.onreconnecting(() => {

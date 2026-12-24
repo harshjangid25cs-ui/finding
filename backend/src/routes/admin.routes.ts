@@ -3,7 +3,8 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { prisma } from "../prisma";
 import jwt from "jsonwebtoken";
-import { JWT_SECRET, requireAdmin } from "../middleware/auth";
+import { JWT_SECRET, requireAdmin, requireSuperAdmin } from "../middleware/auth";
+import { adminSponsorsRouter } from "./adminSponsors.routes";
 import { env } from "../config/env";
 import { getClientIpDiagnostics } from "../utils/clientIp";
 import {
@@ -173,6 +174,9 @@ adminRouter.use((req: Request, res: Response, next) => {
   if (req.path === "/auth/login") return next();
   return requireAdmin(req, res, next);
 });
+
+// Super Admin-only Sponsorships management routes
+adminRouter.use("/sponsors", requireSuperAdmin, adminSponsorsRouter);
 
 // GET /api/admin/me — authoritative live admin identity & role (replaces localStorage trust)
 adminRouter.get("/me", async (req: Request, res: Response) => {
