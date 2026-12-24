@@ -4,6 +4,7 @@
 
 const PUBLIC_AUTH_ENDPOINTS = [
   "/auth/login",
+  "/auth/google",
   "/auth/register",
   "/auth/send-email-verification",
   "/auth/send-otp",

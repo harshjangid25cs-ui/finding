@@ -68,6 +68,10 @@ export const resetPasswordSchema = z.object({
   newPassword: z.string().max(200),
 });
 
+export const googleAuthSchema = z.object({
+  idToken: z.string().trim().min(20, "Invalid Google token.").max(4096, "Invalid Google token."),
+});
+
 export const profileUpdateSchema = z.object({
   name: z.string().trim().max(100).optional(),
   secretName: z.string().trim().max(60).optional(),

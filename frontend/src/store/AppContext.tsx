@@ -21,7 +21,7 @@ export interface UserProfile {
   branch?: string;
   section?: string;
   dob: string;
-  mobile: string;
+  mobile?: string;
   email: string;
   bio?: string;
   capturedIdImage: string | null;

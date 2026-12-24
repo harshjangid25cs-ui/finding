@@ -1,30 +1,20 @@
-import { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
-import { ArrowLeft, ArrowRight, Sparkles, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { ArrowLeft, ArrowRight, Sparkles } from "lucide-react";
 import { useAppStore, useUser } from "../store/AppContext";
-import { generateAiAnonymousNames } from "../utils/aiNameGenerator";
 
 export function SetupStep1() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { dispatch } = useAppStore();
   const user = useUser();
   const [secretName, setSecretName] = useState(user?.secretName || "");
   const [gender, setGender] = useState<"male" | "female" | "">(user?.gender || "male");
   const [errorMessage, setErrorMessage] = useState("");
-  const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
-
-  const refreshAiNames = (g: string = gender) => {
-    const names = generateAiAnonymousNames({ gender: g, semester: user?.semester || "1", branch: user?.branch || "CS" }, 6);
-    setAiSuggestions(names);
-  };
-
-  useEffect(() => {
-    refreshAiNames(gender || "male");
-  }, [gender]);
 
   const handleContinue = () => {
     if (!secretName.trim()) {
-      setErrorMessage("Please enter or pick an AI suggested story name.");
+      setErrorMessage("Please enter an anonymous secret name.");
       return;
     }
     if (!gender) {
@@ -34,7 +24,8 @@ export function SetupStep1() {
     setErrorMessage("");
     dispatch({ type: "SET_USER_FIELD", field: "secretName", value: secretName.trim() });
     dispatch({ type: "SET_USER_FIELD", field: "gender", value: gender });
-    navigate("/setup/2");
+    // Preserve any incoming route state (e.g., Google Sign-In pre-verified email & token)
+    navigate("/setup/2", { state: location.state });
   };
 
   return (
@@ -86,45 +77,9 @@ export function SetupStep1() {
               if (errorMessage) setErrorMessage("");
             }}
             className="bg-transparent border-none focus:ring-0 text-base font-bold text-on-surface w-full p-2 placeholder:text-outline-variant outline-none"
-            placeholder="e.g. CyberKnight, VelvetMuse"
+            placeholder="e.g. MidnightCoffee, CampusOwl"
             required
           />
-        </div>
-
-        {/* AI Suggested Names */}
-        <div className="flex flex-col gap-2 bg-surface-container-low p-3.5 rounded-2xl border border-outline-variant/60">
-          <div className="flex items-center justify-between text-xs font-bold text-on-surface-variant px-1">
-            <span className="flex items-center gap-1.5 text-primary">
-              <Sparkles className="w-3.5 h-3.5 text-primary animate-pulse" />
-              AI Suggested Anonymous Names
-            </span>
-            <button
-              type="button"
-              onClick={() => refreshAiNames()}
-              className="text-[11px] text-on-surface-variant hover:text-primary flex items-center gap-1 transition-colors cursor-pointer"
-            >
-              <RefreshCw className="w-3 h-3" /> Shuffle
-            </button>
-          </div>
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            {aiSuggestions.map((name) => (
-              <button
-                key={name}
-                type="button"
-                onClick={() => {
-                  setSecretName(name);
-                  if (errorMessage) setErrorMessage("");
-                }}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  secretName === name
-                    ? "bg-primary text-on-primary shadow-sm scale-105"
-                    : "bg-surface-container-high hover:bg-surface-container-highest text-on-surface border border-outline-variant/50 active:scale-95"
-                }`}
-              >
-                ✨ {name}
-              </button>
-            ))}
-          </div>
         </div>
 
         <div className="flex flex-col gap-3">
@@ -144,15 +99,24 @@ export function SetupStep1() {
                   : "neo-button bg-surface text-on-surface-variant hover:text-primary"
               }`}
             >
-              {/* Male Avatar Illustration */}
-              <div className={`w-16 h-16 rounded-full flex items-center justify-center transition-transform duration-200 ${
-                gender === "male" ? "bg-primary-container text-on-primary-container scale-105" : "bg-surface-container-high text-primary/70"
-              }`}>
-                <svg className="w-10 h-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  {/* Male icon silhouette / avatar */}
+              <div
+                className={`w-16 h-16 rounded-full flex items-center justify-center transition-transform duration-200 ${
+                  gender === "male"
+                    ? "bg-primary-container text-on-primary-container scale-105"
+                    : "bg-surface-container-high text-primary/70"
+                }`}
+              >
+                <svg
+                  className="w-10 h-10"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
                   <path d="M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
                   <path d="M6 21v-1a6 6 0 0 1 12 0v1" />
-                  <circle cx="18" cy="6" r="3" fill="currentColor" fillOpacity="0.2" className="hidden" />
                 </svg>
               </div>
               <div className="text-center">
@@ -173,12 +137,22 @@ export function SetupStep1() {
                   : "neo-button bg-surface text-on-surface-variant hover:text-primary"
               }`}
             >
-              {/* Female Avatar Illustration */}
-              <div className={`w-16 h-16 rounded-full flex items-center justify-center transition-transform duration-200 ${
-                gender === "female" ? "bg-primary-container text-on-primary-container scale-105" : "bg-surface-container-high text-primary/70"
-              }`}>
-                <svg className="w-10 h-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  {/* Female icon silhouette / avatar */}
+              <div
+                className={`w-16 h-16 rounded-full flex items-center justify-center transition-transform duration-200 ${
+                  gender === "female"
+                    ? "bg-primary-container text-on-primary-container scale-105"
+                    : "bg-surface-container-high text-primary/70"
+                }`}
+              >
+                <svg
+                  className="w-10 h-10"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
                   <path d="M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
                   <path d="M5 21v-1a7 7 0 0 1 14 0v1" />
                   <path d="M12 15a2 2 0 0 0 2-2" strokeDasharray="1 1" />

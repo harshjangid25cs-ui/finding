@@ -246,6 +246,47 @@ export const authService = {
     return res;
   },
 
+  googleAuth: async (idToken: string) => {
+    const res = await apiFetch("/auth/google", {
+      method: "POST",
+      body: JSON.stringify({ idToken }),
+    });
+    if (res?.mode === "login" && res.accessToken) {
+      setAuthToken(res.accessToken);
+      localStorage.setItem("user", JSON.stringify(res.user));
+    }
+    return res;
+  },
+
+  forgotPassword: async (
+    email: string,
+    turnstileToken?: string,
+    antiBot?: { contact_pref_x1?: string }
+  ) => {
+    return apiFetch("/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify({
+        email,
+        ...(turnstileToken ? { turnstileToken } : {}),
+        ...(antiBot?.contact_pref_x1 ? { contact_pref_x1: antiBot.contact_pref_x1 } : {}),
+      }),
+    });
+  },
+
+  verifyResetOtp: async (email: string, otp: string) => {
+    return apiFetch("/auth/verify-reset-otp", {
+      method: "POST",
+      body: JSON.stringify({ email, otp }),
+    });
+  },
+
+  resetPassword: async (email: string, passwordResetToken: string, newPassword: string) => {
+    return apiFetch("/auth/reset-password", {
+      method: "POST",
+      body: JSON.stringify({ email, passwordResetToken, newPassword }),
+    });
+  },
+
   logout: () => {
     clearSession("logout");
   },

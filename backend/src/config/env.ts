@@ -18,6 +18,7 @@ export interface EnvConfig {
   TRUST_PROXY_HOPS: number;
   FRONTEND_ORIGINS: string[];
   TURNSTILE_SECRET_KEY?: string;
+  GOOGLE_CLIENT_ID?: string;
   ENABLE_DEBUG_ENDPOINTS: boolean;
   S3_ENDPOINT?: string;
   S3_REGION?: string;
@@ -162,6 +163,7 @@ function validateEnv(): EnvConfig {
     : Array.from(new Set([...configuredOrigins, ...DEV_LOCAL_ORIGINS]));
 
   const turnstileSecretKey = (process.env.TURNSTILE_SECRET_KEY || "").trim() || undefined;
+  const googleClientId = (process.env.GOOGLE_CLIENT_ID || "").trim() || undefined;
   const enableDebugEndpoints = (process.env.ENABLE_DEBUG_ENDPOINTS || "").trim().toLowerCase() === "true";
 
   const s3Endpoint = (process.env.S3_ENDPOINT || "").trim() || undefined;
@@ -233,6 +235,7 @@ function validateEnv(): EnvConfig {
     TRUST_PROXY_HOPS: trustProxyHops,
     FRONTEND_ORIGINS: frontendOrigins,
     TURNSTILE_SECRET_KEY: turnstileSecretKey,
+    GOOGLE_CLIENT_ID: googleClientId,
     ENABLE_DEBUG_ENDPOINTS: enableDebugEndpoints,
     S3_ENDPOINT: s3Endpoint,
     S3_REGION: s3Region,

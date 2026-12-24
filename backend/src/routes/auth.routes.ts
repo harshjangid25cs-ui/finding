@@ -2,6 +2,8 @@ import { Router, Request, Response } from "express";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import { OAuth2Client } from "google-auth-library";
+import { env } from "../config/env";
 import { prisma } from "../prisma";
 import { authenticateJwt, requireVerified, JWT_SECRET } from "../middleware/auth";
 import { publicUserSelect, selfProfileSelect } from "../db/userSelects";
@@ -31,6 +33,7 @@ import {
   emailOnlySchema,
   verifyOtpSchema,
   resetPasswordSchema,
+  googleAuthSchema,
 } from "../validation/schemas";
 import {
   loginIpLimiter,
@@ -292,6 +295,102 @@ authRouter.post("/login", loginIpLimiter, loginEmailIpLimiter, loginEmailLimiter
     });
   } catch (err: any) {
     return sendServerError(res, "auth_login", err);
+  }
+});
+
+// POST /api/auth/google — smart Google Sign-In (login if exists, else return email verification proof)
+authRouter.post("/google", authIpSafetyLimiter, loginIpLimiter, async (req: Request, res: Response) => {
+  try {
+    if (!env.GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ error: "Google Sign-In is not configured." });
+    }
+
+    const parsed = parseBody(googleAuthSchema, req, res);
+    if (!parsed) return;
+
+    const googleClient = new OAuth2Client(env.GOOGLE_CLIENT_ID);
+    let payload: any;
+    try {
+      const ticket = await googleClient.verifyIdToken({
+        idToken: parsed.idToken,
+        audience: env.GOOGLE_CLIENT_ID,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      return res.status(401).json({ error: "Invalid or expired Google credential." });
+    }
+
+    if (!payload?.email || payload.email_verified !== true) {
+      return res.status(401).json({ error: "Google account email is not verified." });
+    }
+
+    const cleanEmail = normalizeEmailForDelivery(String(payload.email));
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      return res.status(401).json({ error: "Invalid Google email address." });
+    }
+
+    const userSelect = {
+      id: true,
+      email: true,
+      anonymousUsername: true,
+      realName: true,
+      yearSemester: true,
+      mobileNumber: true,
+      gender: true,
+      studentIdPhotoKey: true,
+      isVerifiedBadge: true,
+      collegeName: true,
+      branch: true,
+      role: true,
+      tokenVersion: true,
+      isActive: true,
+    };
+
+    const user = await findUserByCanonicalEmail(prisma, cleanEmail, userSelect);
+    if (user) {
+      if (!user.isActive) {
+        return res.status(403).json({ error: "Account is deactivated." });
+      }
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { lastActiveAt: new Date() },
+        select: { id: true },
+      });
+
+      const token = generateToken(user);
+      return res.json({
+        mode: "login",
+        accessToken: token,
+        token,
+        user: {
+          id: user.id,
+          name: user.realName || user.anonymousUsername,
+          secretName: user.anonymousUsername,
+          mysteryName: user.anonymousUsername,
+          email: user.email,
+          semester: user.yearSemester,
+          mobile: user.mobileNumber,
+          gender: user.gender,
+          hasIdPhoto: Boolean(user.studentIdPhotoKey),
+          isVerifiedBadge: user.isVerifiedBadge,
+          college: user.collegeName,
+          branch: user.branch,
+        },
+      });
+    }
+
+    // Account does NOT exist yet: never auto-create; issue single-use email proof for onboarding.
+    const emailVerificationToken = defaultOtpService.issueVerificationProof(
+      "email_verified",
+      cleanEmail
+    );
+    return res.json({
+      mode: "register",
+      email: cleanEmail,
+      emailVerificationToken,
+    });
+  } catch (err: any) {
+    return sendServerError(res, "auth_google", err);
   }
 });
 
