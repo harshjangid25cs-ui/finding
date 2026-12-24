@@ -41,11 +41,14 @@ export function SponsorOfferSheet({
     localSponsor.showDirections && isSafeHttpsUrl(localSponsor.directionsUrl);
   const canShowWebsite =
     localSponsor.showWebsite && isSafeHttpsUrl(localSponsor.websiteUrl);
+  const campaignHasCoupon =
+    localSponsor.hasCoupon ?? Boolean(localSponsor.couponCode);
   const hasAvailableCoupon =
-    Boolean(localSponsor.couponCode) && !localSponsor.couponExhausted;
+    campaignHasCoupon && !localSponsor.couponExhausted;
+  const isRevealed = Boolean(localSponsor.claimedByMe && localSponsor.couponCode);
 
   const handleClaimAndCopy = async () => {
-    if (claiming || !localSponsor.couponCode) return;
+    if (claiming || !hasAvailableCoupon) return;
     setClaiming(true);
     setClaimError(null);
     try {
@@ -76,6 +79,7 @@ export function SponsorOfferSheet({
       const updated: StudentSponsor = {
         ...localSponsor,
         couponCode: codeToCopy,
+        hasCoupon: true,
         couponExhausted: false,
         claimedByMe: true,
         claimedCount:
@@ -87,7 +91,11 @@ export function SponsorOfferSheet({
       setCopiedJustNow(true);
       onSponsorUpdated?.(updated);
     } catch (err: any) {
-      setClaimError(err?.message || "Could not claim coupon right now.");
+      if (err?.code === "VERIFICATION_REQUIRED" || err?.status === 403 && /verif/i.test(String(err?.message))) {
+        setClaimError("Verify your Student ID to claim campus perks");
+      } else {
+        setClaimError(err?.message || "Could not claim coupon right now.");
+      }
     } finally {
       setClaiming(false);
     }
@@ -171,7 +179,7 @@ export function SponsorOfferSheet({
 
           <p className="text-xs leading-relaxed opacity-95">{localSponsor.offerDescription}</p>
 
-          {/* Coupon Block — completely hidden if exhausted or unset */}
+          {/* Coupon Block — masked teaser until claimed; completely hidden if exhausted or unset */}
           {hasAvailableCoupon && (
             <div
               className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-dashed bg-black/5"
@@ -179,9 +187,15 @@ export function SponsorOfferSheet({
             >
               <div className="flex items-center gap-1.5 min-w-0">
                 <Ticket className="w-4 h-4 shrink-0" />
-                <code className="text-xs font-mono font-extrabold tracking-wide truncate">
-                  {localSponsor.couponCode}
-                </code>
+                {isRevealed ? (
+                  <code className="text-xs font-mono font-extrabold tracking-wide truncate">
+                    {localSponsor.couponCode}
+                  </code>
+                ) : (
+                  <span className="text-xs font-semibold opacity-85 truncate">
+                    Tap below to unlock &amp; copy code
+                  </span>
+                )}
               </div>
 
               <button
@@ -191,10 +205,15 @@ export function SponsorOfferSheet({
                 className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-white inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 active:scale-95 transition-transform"
                 style={{ backgroundColor: localSponsor.accentColor }}
               >
-                {copiedJustNow || localSponsor.claimedByMe ? (
+                {copiedJustNow ? (
                   <>
                     <Check className="w-3.5 h-3.5" />
-                    {copiedJustNow ? "Claimed & Copied" : "Claimed"}
+                    Claimed &amp; Copied!
+                  </>
+                ) : isRevealed ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    Claimed
                   </>
                 ) : claiming ? (
                   "Claiming..."

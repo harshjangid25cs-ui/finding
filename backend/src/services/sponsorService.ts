@@ -13,6 +13,7 @@ export interface StudentSponsorDto {
   textColor: string;
   accentColor: string;
   couponCode: string | null;
+  hasCoupon: boolean;
   couponExhausted: boolean;
   claimedByMe: boolean;
   discountLabel: string;
@@ -68,8 +69,9 @@ export function toStudentSponsorDto(campaign: any, claimedByMe: boolean): Studen
     bgColor: campaign.bgColor,
     textColor: campaign.textColor,
     accentColor: campaign.accentColor,
-    // Critical cap rule: strip couponCode if cap reached and user has not claimed it.
-    couponCode: couponExhausted ? null : (campaign.couponCode ?? null),
+    // Reveal plaintext couponCode ONLY after the student has claimed it.
+    hasCoupon: Boolean(campaign.couponCode),
+    couponCode: claimedByMe ? (campaign.couponCode ?? null) : null,
     couponExhausted,
     claimedByMe,
     discountLabel: campaign.discountLabel || "",
@@ -144,7 +146,8 @@ export type ClaimSponsorResult =
       maxClaims: number | null;
     }
   | { status: "not_found" }
-  | { status: "no_coupon" };
+  | { status: "no_coupon" }
+  | { status: "forbidden_room" };
 
 export async function claimSponsorCoupon(
   campaignId: string,
@@ -153,6 +156,18 @@ export async function claimSponsorCoupon(
 ): Promise<ClaimSponsorResult> {
   try {
     return await prisma.$transaction(async (tx) => {
+      const cleanChatRoomId =
+        typeof chatRoomId === "string" && chatRoomId.trim() ? chatRoomId.trim() : null;
+      if (cleanChatRoomId) {
+        const room = await tx.chatRoom.findUnique({
+          where: { id: cleanChatRoomId },
+          select: { id: true, user1Id: true, user2Id: true },
+        });
+        if (!room || (room.user1Id !== userId && room.user2Id !== userId)) {
+          return { status: "forbidden_room" };
+        }
+      }
+
       const campaign = await tx.sponsorCampaign.findUnique({
         where: { id: campaignId },
       });
@@ -210,7 +225,7 @@ export async function claimSponsorCoupon(
         data: {
           campaignId,
           userId,
-          chatRoomId: chatRoomId ?? null,
+          chatRoomId: cleanChatRoomId,
         },
       });
 

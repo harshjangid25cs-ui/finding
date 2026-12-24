@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { authenticateJwt } from "../middleware/auth";
+import { authenticateJwt, requireVerified } from "../middleware/auth";
 import { authIpSafetyLimiter, sponsorClaimUserLimiter } from "../middleware/rateLimiters";
 import { claimSponsorCoupon, getActiveSponsorsForStudent } from "../services/sponsorService";
 import { sendServerError } from "../utils/errorHandler";
@@ -23,11 +23,12 @@ sponsorRouter.get(
   }
 );
 
-// POST /api/sponsors/:id/claim — atomic, capped coupon claim per student
+// POST /api/sponsors/:id/claim — verified students only, atomic capped coupon claim
 sponsorRouter.post(
   "/:id/claim",
   authIpSafetyLimiter,
   authenticateJwt,
+  requireVerified,
   sponsorClaimUserLimiter,
   async (req: Request, res: Response) => {
     try {
@@ -37,6 +38,9 @@ sponsorRouter.post(
       if (!parsed) return;
 
       const result = await claimSponsorCoupon(campaignId, userId, parsed.chatRoomId ?? null);
+      if (result.status === "forbidden_room") {
+        return res.status(403).json({ error: "Forbidden. Invalid or unauthorized chat room." });
+      }
       if (result.status === "not_found") {
         return res.status(404).json({ error: "Sponsor campaign not found or inactive." });
       }

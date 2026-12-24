@@ -300,7 +300,15 @@ const sponsorBaseFields = {
   endsAt: optionalIsoDate,
 };
 
-export const sponsorCreateSchema = z.object(sponsorBaseFields);
+export const sponsorCreateSchema = z.object(sponsorBaseFields).refine(
+  (data) => {
+    if (data.startsAt && data.endsAt) {
+      return new Date(data.startsAt).getTime() < new Date(data.endsAt).getTime();
+    }
+    return true;
+  },
+  { message: "End date must be after start date." }
+);
 export const sponsorPatchSchema = z.object({
   sponsorName: z.string().trim().min(1, "Sponsor name cannot be empty.").max(100).optional(),
   locationSubtitle: z.string().trim().max(120).optional(),
@@ -329,7 +337,15 @@ export const sponsorPatchSchema = z.object({
   isActive: z.boolean().optional(),
   startsAt: optionalIsoDate,
   endsAt: optionalIsoDate,
-});
+}).refine(
+  (data) => {
+    if (data.startsAt && data.endsAt) {
+      return new Date(data.startsAt).getTime() < new Date(data.endsAt).getTime();
+    }
+    return true;
+  },
+  { message: "End date must be after start date." }
+);
 
 export const sponsorClaimBodySchema = z.object({
   chatRoomId: z.string().trim().max(128).optional().nullable(),

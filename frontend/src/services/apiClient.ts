@@ -491,6 +491,7 @@ export interface StudentSponsor {
   textColor: string;
   accentColor: string;
   couponCode: string | null;
+  hasCoupon?: boolean;
   couponExhausted: boolean;
   claimedByMe: boolean;
   discountLabel: string;

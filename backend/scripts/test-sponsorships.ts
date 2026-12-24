@@ -41,6 +41,15 @@ async function main() {
       tokenVersion: 0,
       isVerifiedBadge: true,
     },
+    "u-unverified": {
+      id: "u-unverified",
+      isActive: true,
+      role: "User",
+      email: "unver@test.invalid",
+      anonymousUsername: "Unver",
+      tokenVersion: 0,
+      isVerifiedBadge: false,
+    },
     "u-mod": {
       id: "u-mod",
       isActive: true,
@@ -208,6 +217,7 @@ async function main() {
       fn({
         sponsorCampaign: prisma.sponsorCampaign,
         sponsorClaim: prisma.sponsorClaim,
+        chatRoom: prisma.chatRoom,
       })
     );
     txChain = run.catch(() => {});
@@ -293,6 +303,8 @@ async function main() {
       { feedInterval: 0 },
       { feedInterval: 21 },
       { maxClaims: -5 },
+      { startsAt: "2026-12-25T12:00:00.000Z", endsAt: "2026-12-25T10:00:00.000Z" },
+      { startsAt: "2026-12-25T12:00:00.000Z", endsAt: "2026-12-25T12:00:00.000Z" },
     ]) {
       const r = await fetch(`${base}/admin/sponsors`, {
         method: "POST",
@@ -313,13 +325,39 @@ async function main() {
     assert.equal(campaign.maxClaims, 2);
     assert.equal(auditLogs.some((a) => a.action === "sponsor_created"), true);
 
+    // 3b. Unverified student can preview GET /sponsors/active (200, couponCode null, hasCoupon true)
+    // but gets 403 VERIFICATION_REQUIRED on POST /sponsors/:id/claim
+    const unverActive = await fetch(`${base}/sponsors/active`, {
+      headers: { Authorization: `Bearer ${sign("u-unverified")}` },
+    });
+    assert.equal(unverActive.status, 200);
+    const unverActiveBody = await unverActive.json();
+    assert.equal(unverActiveBody.readyToMeet[0].hasCoupon, true);
+    assert.equal(unverActiveBody.readyToMeet[0].couponCode, null);
+
+    const unverClaim = await fetch(`${base}/sponsors/${campaign.id}/claim`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sign("u-unverified")}`, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unverClaim.status, 403);
+    assert.equal((await unverClaim.json()).code, "VERIFICATION_REQUIRED");
+
+    // 3c. Invalid/unowned chatRoomId on claim returns 403 (never 500)
+    const badRoomClaim = await fetch(`${base}/sponsors/${campaign.id}/claim`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sign("u-3")}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ chatRoomId: "room-frozen" }),
+    });
+    assert.equal(badRoomClaim.status, 403);
+
     // 4. Coupon cap concurrency test: maxClaims = 2 with 5 concurrent claims from u-1..u-5
     const claimResponses = await Promise.all(
       ["u-1", "u-2", "u-3", "u-4", "u-5"].map((uid) =>
         fetch(`${base}/sponsors/${campaign.id}/claim`, {
           method: "POST",
           headers: { Authorization: `Bearer ${sign(uid)}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ chatRoomId: "room-active" }),
+          body: JSON.stringify({}),
         }).then((r) => r.json())
       )
     );
@@ -371,7 +409,7 @@ async function main() {
     assert.equal(jU1.isMutualReady, false);
     assert.equal(jU1.justMatched, false);
 
-    // u-2 toggles ON -> mutual! justMatched: true + sponsor included (with coupon capped for u-2 if u-2 didn't win)
+    // u-2 toggles ON -> mutual! justMatched: true + sponsor included
     const rU2 = await fetch(`${base}/chatroom/room-active/ready-to-meet`, {
       method: "PATCH",
       headers: { Authorization: `Bearer ${sign("u-2")}`, "Content-Type": "application/json" },
@@ -383,7 +421,24 @@ async function main() {
     assert.equal(jU2.justMatched, true);
     assert.equal(jU2.sponsor?.sponsorName, "Chai Tapri");
 
-    console.log("PASS: Sponsorships RBAC, Zod, atomic concurrency cap (2/5), and Ready-to-Meet (6/6)");
+    // Toggling off and back on does NOT re-trigger justMatched (no duplicate popup spam)
+    const rU2Off = await fetch(`${base}/chatroom/room-active/ready-to-meet`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${sign("u-2")}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ready: false }),
+    });
+    assert.equal(rU2Off.status, 200);
+    const rU2BackOn = await fetch(`${base}/chatroom/room-active/ready-to-meet`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${sign("u-2")}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ready: true }),
+    });
+    assert.equal(rU2BackOn.status, 200);
+    const jU2BackOn = await rU2BackOn.json();
+    assert.equal(jU2BackOn.isMutualReady, true);
+    assert.equal(jU2BackOn.justMatched, false, "readyMatchedAt already set -> no duplicate popup");
+
+    console.log("PASS: Sponsorships RBAC, Zod, verified claim gate, concurrency cap, and Ready-to-Meet (8/8)");
   } finally {
     (prisma.user as any).findUnique = orig.userFindUnique;
     (prisma as any).$transaction = orig.transaction;

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Coffee, ChevronsRight, Check } from "lucide-react";
 
 export interface GenderChatTheme {
@@ -41,6 +41,9 @@ interface ReadyToMeetSliderProps {
   onOpenPerk?: () => void;
 }
 
+const THUMB_LOCK_THRESHOLD = 0.9;
+const THUMB_AND_PADDING_PX = 44;
+
 export function ReadyToMeetSlider({
   theme,
   myReadyToMeet,
@@ -50,56 +53,55 @@ export function ReadyToMeetSlider({
   onOpenPerk,
 }: ReadyToMeetSliderProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const startXRef = useRef<number | null>(null);
-  const movedRef = useRef<boolean>(false);
+  const [trackWidth, setTrackWidth] = useState<number>(0);
   const [dragRatio, setDragRatio] = useState<number | null>(null);
+  const isDragging = dragRatio !== null;
 
-  const activeRatio = dragRatio !== null ? dragRatio : myReadyToMeet ? 1 : 0;
+  // Measure actual track width via ResizeObserver for exact 1:1 thumb travel
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const updateWidth = () => setTrackWidth(el.clientWidth);
+    updateWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [myReadyToMeet, isMutualReady]);
+
+  const maxTravel = Math.max(0, trackWidth - THUMB_AND_PADDING_PX);
+  const activeRatio = myReadyToMeet ? 1 : dragRatio !== null ? dragRatio : 0;
+  const thumbX = Math.round(activeRatio * maxTravel);
 
   const computeRatioFromClientX = (clientX: number): number => {
     const el = trackRef.current;
-    if (!el) return myReadyToMeet ? 1 : 0;
+    if (!el) return 0;
     const rect = el.getBoundingClientRect();
-    const usableWidth = Math.max(1, rect.width - 44); // track width minus thumb & padding
-    const rel = (clientX - rect.left - 22) / usableWidth;
+    const usable = Math.max(1, rect.width - THUMB_AND_PADDING_PX);
+    const rel = (clientX - rect.left - 22) / usable;
     return Math.min(1, Math.max(0, rel));
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (disabled) return;
+    // Once locked ON, stay permanently ON until user explicitly clicks Cancel
+    if (disabled || myReadyToMeet) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    startXRef.current = e.clientX;
-    movedRef.current = false;
-    setDragRatio(myReadyToMeet ? 1 : 0);
+    setDragRatio(computeRatioFromClientX(e.clientX));
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragRatio === null || disabled) return;
-    if (startXRef.current !== null && Math.abs(e.clientX - startXRef.current) > 6) {
-      movedRef.current = true;
-    }
+    if (dragRatio === null || disabled || myReadyToMeet) return;
     setDragRatio(computeRatioFromClientX(e.clientX));
   };
 
   const handlePointerUp = () => {
     if (dragRatio === null) return;
     const finalRatio = dragRatio;
-    const wasMoved = movedRef.current;
     setDragRatio(null);
-    startXRef.current = null;
-    movedRef.current = false;
-    if (disabled) return;
-
-    if (!wasMoved) {
-      // Tap/click fallback toggles cleanly
-      onToggle(!myReadyToMeet);
-      return;
-    }
-
-    if (!myReadyToMeet && finalRatio >= 0.55) {
+    if (disabled || myReadyToMeet) return;
+    // Require full slide (>= 90%) to lock ON; otherwise spring back smoothly to 0
+    if (finalRatio >= THUMB_LOCK_THRESHOLD) {
       onToggle(true);
-    } else if (myReadyToMeet && finalRatio <= 0.45) {
-      onToggle(false);
     }
   };
 
@@ -119,9 +121,9 @@ export function ReadyToMeetSlider({
           aria-label={labelText}
           tabIndex={0}
           onKeyDown={(e) => {
-            if ((e.key === "Enter" || e.key === " ") && !disabled) {
+            if ((e.key === "Enter" || e.key === " ") && !disabled && !myReadyToMeet) {
               e.preventDefault();
-              onToggle(!myReadyToMeet);
+              onToggle(true);
             }
           }}
           onPointerDown={handlePointerDown}
@@ -129,21 +131,30 @@ export function ReadyToMeetSlider({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           className={`relative flex-1 h-11 rounded-full p-1 shadow-md select-none touch-none overflow-hidden flex items-center transition-opacity ${
-            disabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
+            disabled
+              ? "opacity-60 cursor-not-allowed"
+              : myReadyToMeet
+              ? "cursor-default"
+              : "cursor-grab active:cursor-grabbing"
           }`}
           style={{ background: theme.gradient }}
         >
+          {/* Progressive fill sheen as user slides toward the lock point */}
+          <div
+            className={`absolute inset-y-0 left-0 bg-white/15 pointer-events-none ${
+              isDragging ? "transition-none" : "transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            }`}
+            style={{ width: `${Math.round(activeRatio * 100)}%` }}
+          />
+
           {/* Thumb */}
           <div
-            className="w-9 h-9 rounded-full bg-white shadow-md flex items-center justify-center shrink-0 z-10 transition-transform duration-200 ease-out"
-            style={{
-              transform:
-                trackRef.current && activeRatio > 0
-                  ? `translateX(${Math.round(activeRatio * Math.max(0, trackRef.current.clientWidth - 44))}px)`
-                  : activeRatio === 1
-                  ? "translateX(calc(100% + 160px))"
-                  : "translateX(0px)",
-            }}
+            className={`w-9 h-9 rounded-full bg-white shadow-md flex items-center justify-center shrink-0 z-10 will-change-transform ${
+              isDragging
+                ? "transition-none"
+                : "transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            }`}
+            style={{ transform: `translateX(${thumbX}px)` }}
           >
             {isMutualReady ? (
               <Check className="w-4 h-4" style={{ color: theme.primary }} />
@@ -153,7 +164,12 @@ export function ReadyToMeetSlider({
           </div>
 
           {/* Chevrons & Label */}
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none px-12">
+          <div
+            className="absolute inset-0 flex items-center justify-center pointer-events-none px-12"
+            style={{
+              opacity: myReadyToMeet ? 1 : Math.max(0.35, 1 - activeRatio * 0.55),
+            }}
+          >
             {!myReadyToMeet && (
               <ChevronsRight className="w-4 h-4 text-white/80 mr-1.5 animate-pulse shrink-0" />
             )}
@@ -162,6 +178,17 @@ export function ReadyToMeetSlider({
             </span>
           </div>
         </div>
+
+        {myReadyToMeet && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => onToggle(false)}
+            className="h-11 px-3 rounded-full text-xs font-bold border border-outline-variant bg-surface-container-high text-on-surface-variant hover:text-on-surface shrink-0 cursor-pointer disabled:opacity-60 active:scale-95 transition-transform"
+          >
+            Cancel
+          </button>
+        )}
 
         {isMutualReady && onOpenPerk && (
           <button

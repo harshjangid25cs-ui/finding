@@ -44,4 +44,12 @@ assert.equal(chatTsx.includes("setMyReadyToMeet(prevMy)"), true, "Chat Ready-to-
 assert.equal(adminLayoutTsx.includes("/admin/sponsorships"), true, "Admin sidebar must link to /admin/sponsorships");
 assert.equal(sponsorshipsTsx.includes("if (!isSuperAdmin)"), true, "Sponsorships page must guard non-Super Admin");
 
-console.log("PASS: Sponsorships UI overflow, reduced-motion, z-index, HTTPS, and rollback checks (5/5)");
+// 6. ReadyToMeetSlider ResizeObserver, full-slide lock (0.9), and Cancel button
+const sliderTsx = fs.readFileSync(path.join(root, "src/components/ReadyToMeetSlider.tsx"), "utf8");
+assert.equal(sliderTsx.includes("ResizeObserver"), true, "Slider must measure width via ResizeObserver");
+assert.equal(sliderTsx.includes("0.9"), true, "Slider must require full slide (>= 0.9) to lock ON");
+assert.equal(sliderTsx.includes("transition-none"), true, "Slider must disable CSS transition while dragging");
+assert.equal(sliderTsx.includes("Cancel"), true, "Slider must show explicit Cancel button when locked ON");
+assert.equal(offerSheetTsx.includes("Verify your Student ID to claim campus perks"), true, "OfferSheet must show friendly verification message on 403");
+
+console.log("PASS: Sponsorships UI overflow, reduced-motion, z-index, HTTPS, slider & rollback checks (6/6)");

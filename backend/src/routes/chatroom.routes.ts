@@ -6,7 +6,7 @@ import { getAuthorizedChatRoom } from "../services/chatRoomAuth";
 import { getTopReadyToMeetSponsor } from "../services/sponsorService";
 import { publicAuthorSelect } from "../db/userSelects";
 import { sendServerError, logSafeError } from "../utils/errorHandler";
-import { authIpSafetyLimiter, chatMessageUserLimiter } from "../middleware/rateLimiters";
+import { authIpSafetyLimiter, chatMessageUserLimiter, readyToMeetUserLimiter } from "../middleware/rateLimiters";
 import { parseBody, chatMessageSchema, readyToMeetToggleSchema } from "../validation/schemas";
 
 export const chatRoomRouter = Router();
@@ -362,6 +362,7 @@ chatRoomRouter.patch(
   authIpSafetyLimiter,
   authenticateJwt,
   requireVerified,
+  readyToMeetUserLimiter,
   async (req: Request, res: Response) => {
     try {
       const chatRoomId = String(req.params.id);
@@ -406,7 +407,8 @@ chatRoomRouter.patch(
       const nextUser1Ready = isUser1 ? parsed.ready : Boolean(room.user1ReadyToMeet);
       const nextUser2Ready = isUser2 ? parsed.ready : Boolean(room.user2ReadyToMeet);
       const isMutualReady = nextUser1Ready && nextUser2Ready;
-      const justMatched = !wasMutual && isMutualReady;
+      // Only trigger auto-popup once per room (when readyMatchedAt was previously null)
+      const justMatched = !wasMutual && isMutualReady && !room.readyMatchedAt;
 
       const updateData: Record<string, any> = isUser1
         ? { user1ReadyToMeet: parsed.ready }
