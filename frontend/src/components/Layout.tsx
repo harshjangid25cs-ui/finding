@@ -43,7 +43,7 @@ export function Layout() {
         className={`flex-1 w-full flex flex-col relative z-10 ${
           !hideNavs
             ? "max-w-4xl mx-auto px-4 sm:px-6 md:px-8 py-6 md:ml-80"
-            : location.pathname === "/login"
+            : ["/", "/login", "/setup/1", "/setup/2", "/setup/3"].includes(location.pathname)
               ? "p-0"
               : "max-w-4xl mx-auto p-0"
         }`}

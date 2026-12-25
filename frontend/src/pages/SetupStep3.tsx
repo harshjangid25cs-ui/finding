@@ -78,14 +78,14 @@ export function SetupStep3() {
 
       if (isScanning && !captured) {
         const gradient = ctx.createLinearGradient(0, yPos - 15, 0, yPos + 15);
-        gradient.addColorStop(0, "rgba(99, 87, 68, 0)");
-        gradient.addColorStop(0.5, "rgba(124, 111, 91, 0.8)");
-        gradient.addColorStop(1, "rgba(99, 87, 68, 0)");
+        gradient.addColorStop(0, "rgba(92, 110, 80, 0)");
+        gradient.addColorStop(0.5, "rgba(92, 110, 80, 0.72)");
+        gradient.addColorStop(1, "rgba(92, 110, 80, 0)");
 
         ctx.fillStyle = gradient;
         ctx.fillRect(0, yPos - 15, canvas.width, 30);
 
-        ctx.fillStyle = "#7c6f5b";
+        ctx.fillStyle = "#5C6E50";
         ctx.fillRect(0, yPos, canvas.width, 2);
 
         yPos += 2.5 * direction;
@@ -223,148 +223,157 @@ export function SetupStep3() {
   };
 
   return (
-    <div className="w-full max-w-md mx-auto pt-6 px-4 pb-24 min-h-screen flex flex-col justify-between relative">
-      {/* Header */}
-      <div>
-        <header className="flex items-center justify-between py-2 mb-4 sticky top-0 z-50 bg-surface/80 backdrop-blur-xl">
-          <button
-            onClick={() => {
-              stopStream();
-              navigate(-1);
-            }}
-            className="w-10 h-10 rounded-full flex items-center justify-center neo-outset text-primary bg-surface active:scale-95 transition-all cursor-pointer"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <div className="glass-blob px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 border border-outline-variant/30">
-            <span className="w-2 h-2 rounded-full bg-primary animate-pulse"></span>
-            <span className="text-[11px] font-bold text-primary tracking-widest uppercase">
-              Step 3 of 3
-            </span>
-          </div>
-          <div className="w-10"></div>
-        </header>
-
-        {/* Title */}
-        <div className="text-center mb-6 px-2">
-          <h1 className="text-2xl font-bold text-on-surface mb-2">Live ID Scan</h1>
-          <p className="text-sm text-on-surface-variant flex items-center justify-center gap-1.5">
-            <Shield className="w-4 h-4 text-primary" />
-            Align your ID card inside the frame to verify
-          </p>
-        </div>
-
-        {/* Camera Viewfinder Area */}
-        <div className="relative w-full aspect-[4/3] max-w-[340px] mx-auto bg-surface-container-low rounded-3xl p-3 flex flex-col items-center justify-center neo-inset overflow-hidden">
-          <div className="relative w-full h-full rounded-2xl overflow-hidden flex items-center justify-center bg-surface-container">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`w-full h-full object-cover rounded-xl ${
-                cameraActive && !captured ? "block" : "hidden"
-              }`}
-            />
-
-            {!cameraActive || captured ? (
-              capturedImage ? (
-                <img
-                  src={capturedImage}
-                  alt="Captured ID"
-                  className="w-full h-full object-cover rounded-xl"
-                />
-              ) : (
-                <div className="flex flex-col items-center justify-center text-on-surface-variant p-4 text-center">
-                  <Camera className="w-10 h-10 mb-2 opacity-60 text-primary" />
-                  <span className="text-xs font-semibold">
-                    Tap the shutter button below to open your camera and scan your ID
-                  </span>
-                </div>
-              )
-            ) : null}
-
-            <canvas
-              ref={canvasRef}
-              width={320}
-              height={220}
-              className="absolute inset-0 w-full h-full pointer-events-none rounded-xl"
-            />
-
-            <div className="absolute top-2 left-2 w-8 h-8 border-t-4 border-l-4 border-primary rounded-tl-xl z-20"></div>
-            <div className="absolute top-2 right-2 w-8 h-8 border-t-4 border-r-4 border-primary rounded-tr-xl z-20"></div>
-            <div className="absolute bottom-2 left-2 w-8 h-8 border-b-4 border-l-4 border-primary rounded-bl-xl z-20"></div>
-            <div className="absolute bottom-2 right-2 w-8 h-8 border-b-4 border-r-4 border-primary rounded-br-xl z-20"></div>
-
-            {captured && (
-              <div className="absolute inset-0 bg-primary/20 backdrop-blur-xs flex flex-col items-center justify-center gap-2 z-30">
-                <CheckCircle2 className="w-12 h-12 text-on-primary bg-primary rounded-full p-1 shadow-lg" />
-                <span className="text-xs font-bold text-on-primary uppercase tracking-widest bg-primary/80 px-3 py-1 rounded-full">
-                  Photo Captured
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Camera Permission / Unavailable Error Card */}
-        {cameraError && (
-          <div className="mt-4 p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-center space-y-3">
-            <p className="text-xs font-bold text-red-600 leading-relaxed">{cameraError}</p>
+    <div
+      className="w-full min-h-screen flex flex-col items-center relative overflow-x-hidden"
+      style={{
+        background: "linear-gradient(180deg, #F9FBF7 0%, #EFF4EA 100%)",
+      }}
+    >
+      <div className="w-full max-w-md mx-auto pt-6 px-5 pb-12 min-h-screen flex flex-col justify-between relative">
+        {/* Header */}
+        <div>
+          <header className="flex items-center justify-between py-2 mb-5 sticky top-0 z-50 bg-[#F8FAF6]/85 backdrop-blur-md rounded-full">
             <button
               type="button"
-              onClick={() => void startCamera()}
-              className="px-4 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold inline-flex items-center gap-1.5 neo-outset active:scale-95 transition-transform cursor-pointer"
+              onClick={() => {
+                stopStream();
+                navigate(-1);
+              }}
+              aria-label="Go back"
+              className="w-10 h-10 rounded-full flex items-center justify-center bg-white border border-[#E0E7D7] shadow-[0_6px_16px_-6px_rgba(63,75,54,0.16)] text-[#3F4B36] active:scale-95 transition-all cursor-pointer"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Retry Camera
+              <ArrowLeft className="w-5 h-5" />
             </button>
-          </div>
-        )}
+            <div className="bg-[#E8EFE1] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 border border-[#D4DEC9]">
+              <span className="w-2 h-2 rounded-full bg-[#4B5842] animate-pulse"></span>
+              <span className="text-[11px] font-bold text-[#45533C] tracking-widest uppercase">
+                Step 3 of 3
+              </span>
+            </div>
+            <div className="w-10"></div>
+          </header>
 
-        {/* Live Camera Shutter Control Only */}
-        <div className="flex flex-col items-center justify-center mt-5 gap-3">
+          {/* Title */}
+          <div className="text-center mb-6 px-2">
+            <h1 className="text-2xl font-bold text-[#333D2C] mb-2">Live ID Scan</h1>
+            <p className="text-sm text-[#626F58] flex items-center justify-center gap-1.5">
+              <Shield className="w-4 h-4 text-[#5A6B4E]" />
+              Align your ID card inside the frame to verify
+            </p>
+          </div>
+
+          {/* Camera Viewfinder Area */}
+          <div className="relative w-full aspect-[4/3] max-w-[340px] mx-auto bg-white border border-[#E0E7D7] shadow-[0_14px_30px_-16px_rgba(63,75,54,0.16)] rounded-3xl p-3 flex flex-col items-center justify-center overflow-hidden">
+            <div className="relative w-full h-full rounded-2xl overflow-hidden flex items-center justify-center bg-[#F1F5EC]">
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`w-full h-full object-cover rounded-xl ${
+                  cameraActive && !captured ? "block" : "hidden"
+                }`}
+              />
+
+              {!cameraActive || captured ? (
+                capturedImage ? (
+                  <img
+                    src={capturedImage}
+                    alt="Captured ID"
+                    className="w-full h-full object-cover rounded-xl"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center text-[#5D6B53] p-4 text-center">
+                    <Camera className="w-10 h-10 mb-2 opacity-70 text-[#5A6B4E]" />
+                    <span className="text-xs font-semibold">
+                      Tap the shutter button below to open your camera and scan your ID
+                    </span>
+                  </div>
+                )
+              ) : null}
+
+              <canvas
+                ref={canvasRef}
+                width={320}
+                height={220}
+                className="absolute inset-0 w-full h-full pointer-events-none rounded-xl"
+              />
+
+              <div className="absolute top-2 left-2 w-8 h-8 border-t-4 border-l-4 border-[#5C6E50] rounded-tl-xl z-20"></div>
+              <div className="absolute top-2 right-2 w-8 h-8 border-t-4 border-r-4 border-[#5C6E50] rounded-tr-xl z-20"></div>
+              <div className="absolute bottom-2 left-2 w-8 h-8 border-b-4 border-l-4 border-[#5C6E50] rounded-bl-xl z-20"></div>
+              <div className="absolute bottom-2 right-2 w-8 h-8 border-b-4 border-r-4 border-[#5C6E50] rounded-br-xl z-20"></div>
+
+              {captured && (
+                <div className="absolute inset-0 bg-[#4B5842]/20 backdrop-blur-xs flex flex-col items-center justify-center gap-2 z-30">
+                  <CheckCircle2 className="w-12 h-12 text-white bg-[#4B5842] rounded-full p-1 shadow-lg" />
+                  <span className="text-xs font-bold text-white uppercase tracking-widest bg-[#4B5842]/90 px-3 py-1 rounded-full">
+                    Photo Captured
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Camera Permission / Unavailable Error Card */}
+          {cameraError && (
+            <div className="mt-4 p-4 rounded-2xl bg-red-500/10 border border-red-500/25 text-center space-y-3">
+              <p className="text-xs font-bold text-red-600 leading-relaxed">{cameraError}</p>
+              <button
+                type="button"
+                onClick={() => void startCamera()}
+                className="px-4 py-2 rounded-xl bg-[#4B5842] text-white text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry Camera
+              </button>
+            </div>
+          )}
+
+          {/* Live Camera Shutter Control Only */}
+          <div className="flex flex-col items-center justify-center mt-5 gap-3">
+            <button
+              type="button"
+              onClick={() => void handleShutterClick()}
+              className={`w-16 h-16 rounded-full flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+                captured
+                  ? "bg-[#E8EFE1] text-[#3F4B36] border border-[#D4DEC9] hover:bg-[#DDE6D4]"
+                  : "bg-[#4B5842] hover:bg-[#3F4B37] text-white shadow-[0_10px_22px_-8px_rgba(75,88,66,0.45)]"
+              }`}
+              title={captured ? "Retake photo" : cameraActive ? "Snap photo" : "Open camera"}
+            >
+              {captured ? <RefreshCw className="w-7 h-7" /> : <Camera className="w-7 h-7" />}
+            </button>
+
+            <span className="text-xs font-semibold text-[#626F58] text-center">
+              {captured
+                ? "Photo ready! Click Submit ID & Finish Setup"
+                : cameraActive
+                ? "Tap the shutter button to capture your ID"
+                : "Tap the camera button to start live ID scan"}
+            </span>
+          </div>
+        </div>
+
+        {/* Footer Action */}
+        <div className="mt-6 w-full flex flex-col gap-3">
+          <p className="text-[11px] font-medium text-[#536049] text-center bg-[#F0F5EA] border border-[#D8E1CD] rounded-2xl px-3.5 py-2.5">
+            Your student ID photo is used only to verify your enrollment and is permanently deleted within 7 days after review.
+          </p>
+          {errorMessage && (
+            <p className="text-xs font-bold text-red-600 text-center animate-fade-in bg-red-500/10 py-2.5 px-4 rounded-2xl border border-red-500/20">
+              {errorMessage}
+            </p>
+          )}
           <button
             type="button"
-            onClick={() => void handleShutterClick()}
-            className={`w-16 h-16 rounded-full flex items-center justify-center neo-outset active:scale-95 transition-all cursor-pointer ${
-              captured
-                ? "bg-surface-container text-primary hover:bg-surface-container-high"
-                : "bg-primary text-on-primary shadow-lg"
-            }`}
-            title={captured ? "Retake photo" : cameraActive ? "Snap photo" : "Open camera"}
+            onClick={handleContinue}
+            className="w-full py-4 bg-[#4B5842] hover:bg-[#3F4B37] text-white font-semibold text-base rounded-full flex items-center justify-center gap-2 shadow-[0_10px_24px_-10px_rgba(75,88,66,0.42)] active:scale-[0.98] transition-all cursor-pointer"
           >
-            {captured ? <RefreshCw className="w-7 h-7" /> : <Camera className="w-7 h-7" />}
+            <span>{captured ? "Submit ID & Finish Setup" : "Continue"}</span>
+            <ArrowRight className="w-5 h-5" />
           </button>
-
-          <span className="text-xs font-semibold text-on-surface-variant text-center">
-            {captured
-              ? "Photo ready! Click Submit ID & Finish Setup"
-              : cameraActive
-              ? "Tap the shutter button to capture your ID"
-              : "Tap the camera button to start live ID scan"}
-          </span>
         </div>
-      </div>
-
-      {/* Footer Action */}
-      <div className="mt-6 w-full flex flex-col gap-3">
-        <p className="text-[11px] font-medium text-on-surface-variant text-center bg-surface-container-low border border-outline-variant/50 rounded-xl px-3 py-2">
-          Your student ID photo is used only to verify your enrollment and is permanently deleted within 7 days after review.
-        </p>
-        {errorMessage && (
-          <p className="text-xs font-bold text-red-500 text-center animate-fade-in bg-red-500/10 py-2.5 px-4 rounded-xl border border-red-500/20">
-            {errorMessage}
-          </p>
-        )}
-        <button
-          type="button"
-          onClick={handleContinue}
-          className="w-full py-4 bg-primary text-on-primary font-bold text-base rounded-2xl flex items-center justify-center gap-2 neo-outset active:scale-95 transition-transform shadow-lg cursor-pointer"
-        >
-          <span>{captured ? "Submit ID & Finish Setup" : "Continue"}</span>
-          <ArrowRight className="w-5 h-5" />
-        </button>
       </div>
     </div>
   );
