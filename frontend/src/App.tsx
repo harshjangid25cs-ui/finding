@@ -9,6 +9,8 @@ import { GlobalLoader } from "./components/GlobalLoader";
 import { AppProvider, useUser } from "./store/AppContext";
 import { getAuthToken } from "./services/apiClient";
 import { computeRouteRedirect } from "./utils/session";
+import { useAutoFullscreen } from "./hooks/useAutoFullscreen";
+import { InstallAppBanner } from "./components/InstallAppBanner";
 
 
 import { Onboarding } from "./pages/Onboarding";
@@ -31,6 +33,7 @@ import { AdminModule } from "./admin/App";
 function ProtectedRoute() {
   const user = useUser();
   const location = useLocation();
+  useAutoFullscreen(true);
   const hasToken = Boolean(getAuthToken());
   const redirectTarget = computeRouteRedirect(
     location.pathname,
@@ -42,7 +45,12 @@ function ProtectedRoute() {
     return <Navigate to={redirectTarget} replace />;
   }
 
-  return <Outlet />;
+  return (
+    <>
+      <Outlet />
+      <InstallAppBanner />
+    </>
+  );
 }
 
 export default function App() {
