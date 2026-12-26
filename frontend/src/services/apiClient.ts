@@ -614,7 +614,8 @@ class RealtimeChatClient {
           // Always read current token dynamically so reconnects never reuse a revoked token
           accessTokenFactory: () => getAuthToken() || "",
           transport: signalR.HttpTransportType.WebSockets | signalR.HttpTransportType.LongPolling,
-          skipNegotiation: false
+          skipNegotiation: false,
+          withCredentials: false
         })
         .withAutomaticReconnect({
           nextRetryDelayInMilliseconds: (ctx) => {
