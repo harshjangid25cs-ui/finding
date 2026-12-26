@@ -6,6 +6,9 @@ export interface AuthorizedChatRoom {
   user1Id: string;
   user2Id: string;
   isActive: boolean;
+  user1ReadyToMeet: boolean;
+  user2ReadyToMeet: boolean;
+  readyMatchedAt: Date | null;
 }
 
 export type ChatRoomAuthResult =
@@ -37,6 +40,9 @@ export async function getAuthorizedChatRoom(
       user1Id: true,
       user2Id: true,
       isActive: true,
+      user1ReadyToMeet: true,
+      user2ReadyToMeet: true,
+      readyMatchedAt: true,
     },
   });
 

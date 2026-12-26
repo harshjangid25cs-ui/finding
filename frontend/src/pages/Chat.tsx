@@ -669,7 +669,7 @@ export function Chat() {
         </div>
       )}
 
-      <header className="bg-surface/90 backdrop-blur-xl sticky top-0 w-full z-50 border-b border-white/10 shadow-xs flex justify-between items-center px-4 sm:px-6 py-2 h-16 shrink-0">
+      <header className="bg-surface/98 sticky top-0 w-full z-50 border-b border-white/10 shadow-xs flex justify-between items-center px-4 sm:px-6 py-2 h-16 shrink-0">
         <button
           onClick={() => navigate("/chats")}
           className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant active:scale-95 duration-200 cursor-pointer"
@@ -839,7 +839,7 @@ export function Chat() {
         <div ref={bottomRef} />
       </main>
 
-      <footer className="bg-surface-container-low/95 backdrop-blur-2xl border-t border-white/30 px-4 py-3 shrink-0 z-40 relative">
+      <footer className="bg-surface-container-low/98 border-t border-white/30 px-4 py-3 shrink-0 z-40 relative">
         {/* Attach Menu Popup */}
         {showAttachMenu && (
           <div className="absolute bottom-16 left-4 bg-surface neo-outset rounded-2xl p-2 border border-white/40 shadow-xl flex flex-col gap-1 z-50 animate-in fade-in slide-in-from-bottom-2 duration-150 min-w-[180px]">

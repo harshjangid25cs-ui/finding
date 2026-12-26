@@ -253,18 +253,12 @@ chatRoomRouter.get("/:id/messages", authenticateJwt, requireVerified, async (req
       }
     }
 
-    const roomFlags = await prisma.chatRoom.findUnique({
-      where: { id: chatRoomId },
-      select: { user1Id: true, user1ReadyToMeet: true, user2ReadyToMeet: true },
-    });
-    if (roomFlags) {
-      const isUser1 = roomFlags.user1Id === currentUserId;
-      const u1Ready = Boolean(roomFlags.user1ReadyToMeet);
-      const u2Ready = Boolean(roomFlags.user2ReadyToMeet);
-      res.setHeader("X-My-Ready-To-Meet", (isUser1 ? u1Ready : u2Ready) ? "true" : "false");
-      res.setHeader("X-Partner-Ready-To-Meet", (isUser1 ? u2Ready : u1Ready) ? "true" : "false");
-      res.setHeader("X-Mutual-Ready", u1Ready && u2Ready ? "true" : "false");
-    }
+    const isUser1 = authResult.room.user1Id === currentUserId;
+    const u1Ready = Boolean(authResult.room.user1ReadyToMeet);
+    const u2Ready = Boolean(authResult.room.user2ReadyToMeet);
+    res.setHeader("X-My-Ready-To-Meet", (isUser1 ? u1Ready : u2Ready) ? "true" : "false");
+    res.setHeader("X-Partner-Ready-To-Meet", (isUser1 ? u2Ready : u1Ready) ? "true" : "false");
+    res.setHeader("X-Mutual-Ready", u1Ready && u2Ready ? "true" : "false");
 
     res.setHeader("X-Has-More", hasMore ? "true" : "false");
     if (nextCursor) {
@@ -308,22 +302,15 @@ chatRoomRouter.post("/:id/messages", authIpSafetyLimiter, authenticateJwt, requi
       return res.status(403).json({ error: "Forbidden. You cannot send messages to this chat room." });
     }
 
-    const sender = await prisma.user.findUnique({
-      where: { id: senderId },
-      select: publicAuthorSelect,
-    });
-    if (!sender) {
-      return res.status(404).json({ error: "Sender account not found." });
-    }
+    const senderName = req.user!.mysteryName || "Anonymous";
 
     const message = await prisma.chatMessage.create({
       data: {
         chatRoomId,
-        senderId: sender.id,
+        senderId,
         content: content || "",
         sentAt: new Date(),
       },
-      include: { sender: { select: publicAuthorSelect } },
     });
 
     const payload = {
@@ -331,7 +318,7 @@ chatRoomRouter.post("/:id/messages", authIpSafetyLimiter, authenticateJwt, requi
       chatRoomId,
       senderId: message.senderId,
       sender: "them",
-      senderName: sender.anonymousUsername || "Anonymous",
+      senderName,
       content: message.content,
       text: message.content,
       sentAt: message.sentAt.toISOString(),
@@ -346,7 +333,7 @@ chatRoomRouter.post("/:id/messages", authIpSafetyLimiter, authenticateJwt, requi
       id: message.id,
       senderId: message.senderId,
       sender: "me",
-      senderName: sender.anonymousUsername || "Anonymous",
+      senderName,
       content: message.content,
       text: message.content,
       sentAt: message.sentAt.toISOString(),
@@ -381,21 +368,7 @@ chatRoomRouter.patch(
         return res.status(403).json({ error: "Forbidden. You are not a participant in this room." });
       }
 
-      const room = await prisma.chatRoom.findUnique({
-        where: { id: chatRoomId },
-        select: {
-          id: true,
-          user1Id: true,
-          user2Id: true,
-          isActive: true,
-          user1ReadyToMeet: true,
-          user2ReadyToMeet: true,
-          readyMatchedAt: true,
-        },
-      });
-      if (!room) {
-        return res.status(404).json({ error: "Chat room not found." });
-      }
+      const room = authResult.room;
 
       const isUser1 = room.user1Id === userId;
       const isUser2 = room.user2Id === userId;

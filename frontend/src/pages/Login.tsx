@@ -341,16 +341,16 @@ export function Login() {
 
   return (
     <div
-      className="w-full min-h-screen flex flex-col justify-between bg-[#FAF7F1] relative overflow-x-hidden"
+      className="w-full min-h-screen flex flex-col justify-between bg-[#FAF7F1] relative overflow-x-hidden overflow-y-auto"
       style={{
         backgroundImage:
           "radial-gradient(circle at 16% 6%, rgba(255,255,255,0.65), transparent 44%), radial-gradient(circle at 88% 94%, rgba(235,227,213,0.34), transparent 50%)",
       }}
     >
-      <div className="w-full max-w-[420px] mx-auto flex-1 flex flex-col justify-between px-6 pt-7 pb-8 relative z-10">
+      <div className="w-full max-w-[420px] mx-auto flex-1 flex flex-col justify-between px-6 pt-7 pb-[max(2rem,env(safe-area-inset-bottom))] relative z-10">
         <div>
           {/* Header Row: Soft white back button on left, Finding wordmark + speech bubble on right */}
-          <header className="flex items-center justify-between mb-11">
+          <header className="flex items-center justify-between mb-9 sm:mb-11">
             <button
               type="button"
               onClick={() => navigate("/")}
@@ -364,7 +364,7 @@ export function Login() {
 
           {/* Editorial Serif Headline — exact 2-line match */}
           <h1
-            className="text-[44px] sm:text-[46px] leading-[1.08] tracking-[-0.02em] text-[#4E4335] mb-11 font-normal"
+            className="text-[40px] sm:text-[46px] leading-[1.08] tracking-[-0.02em] text-[#4E4335] mb-9 sm:mb-11 font-normal"
             style={{ fontFamily: "'Newsreader', Georgia, 'Times New Roman', serif" }}
           >
             Back to your
@@ -378,7 +378,7 @@ export function Login() {
               transform: "rotate(-4.2deg)",
               transformOrigin: "17px 17px",
             }}
-            className="relative w-full"
+            className="relative w-full mb-10 sm:mb-12"
           >
             {/* Resting soft shadow pinned closely beneath the flat portion of the card */}
             <div
@@ -540,12 +540,13 @@ export function Login() {
                 isSoundEnabled,
                 isLoading,
               }}
+              compact={Boolean(errorMessage || successMessage)}
             />
           </div>
         </div>
 
-        {/* Bottom Footer Row: "New here? Create account" left, Google pill right */}
-        <footer className="pt-10 -mx-2 sm:mx-0 flex items-center justify-between gap-2 flex-nowrap">
+        {/* Bottom Footer Row: always above the curl overlay & safe on 390px and smaller screens */}
+        <footer className="relative z-40 pt-8 pb-4 sm:mx-0 flex items-center justify-between gap-x-2 gap-y-3 flex-wrap min-[380px]:flex-nowrap">
           <p className="text-[12px] sm:text-[12.5px] text-[#564B3C] shrink-0 whitespace-nowrap">
             New here?{" "}
             <Link
@@ -563,7 +564,7 @@ export function Login() {
                 disabled={isLoading}
                 theme="filled_black"
                 size="large"
-                width={200}
+                width={198}
               />
             </div>
           )}

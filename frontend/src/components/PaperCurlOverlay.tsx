@@ -11,9 +11,11 @@ export interface CardSnapshotData {
 interface PaperCurlOverlayProps {
   cardRef: RefObject<HTMLDivElement | null>;
   snapshot: CardSnapshotData;
+  /** When true (e.g., error or status banner visible), keep curl minimal so messages & buttons stay fully clear. */
+  compact?: boolean;
 }
 
-const PAD = 78; // Generous bleed margin around card so lifted corner + wide wall shadow never clip
+const PAD = 56; // Bleed margin for lifted corner & wall shadow without overlapping footer controls
 const CORNER_RAD = 22;
 const PI = Math.PI;
 
@@ -443,11 +445,13 @@ function compileShader(
   return shader;
 }
 
-export function PaperCurlOverlay({ cardRef, snapshot }: PaperCurlOverlayProps) {
+export function PaperCurlOverlay({ cardRef, snapshot, compact = false }: PaperCurlOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const snapshotRef = useRef<CardSnapshotData>(snapshot);
+  const compactRef = useRef(compact);
   const needsTextureRefreshRef = useRef(true);
   snapshotRef.current = snapshot;
+  compactRef.current = compact;
 
   useEffect(() => {
     needsTextureRefreshRef.current = true;
@@ -650,11 +654,12 @@ export function PaperCurlOverlay({ cardRef, snapshot }: PaperCurlOverlayProps) {
       const ty = nx;
 
       const sMax = W * nx + H * ny;
-      // Axis travels smoothly from bottom-right corner up-left into the card
-      const peelSpan = sMax * (0.06 + curl * 0.44);
+      // Keep the curl decorative in the bottom-right corner so Turnstile, error banner, and Sign In stay clear
+      const maxSpanRatio = compactRef.current ? 0.14 : 0.25;
+      const peelSpan = sMax * (0.04 + curl * maxSpanRatio);
       const cPos = sMax - peelSpan;
-      const cylRadius = 18 + curl * 32;
-      const waveAmp = curl * 5.2;
+      const cylRadius = compactRef.current ? 14 + curl * 12 : 16 + curl * 20;
+      const waveAmp = compactRef.current ? curl * 1.8 : curl * 3.8;
 
       // Clip flat HTML card right at the cylinder contact axis so zero flat corner pokes through
       updateHtmlClip(nx, ny, cPos + 0.5);
@@ -665,7 +670,7 @@ export function PaperCurlOverlay({ cardRef, snapshot }: PaperCurlOverlayProps) {
       gl.uniform2f(uTangent, tx, ty);
       gl.uniform1f(uWavePhase, elapsed * 1.1);
       gl.uniform1f(uWaveAmp, waveAmp);
-      gl.uniform1f(uStrength, Math.min(1, 0.25 + curl * 1.25));
+      gl.uniform1f(uStrength, Math.min(1, 0.22 + curl * 1.05));
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
