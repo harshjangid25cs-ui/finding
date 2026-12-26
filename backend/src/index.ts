@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import express, { Request, Response } from "express";
 import http from "http";
 import cors from "cors";
+import compression from "compression";
 import helmet from "helmet";
 import path from "path";
 import { setupChatHub, closeChatHub } from "./websocket/chatHub";
@@ -66,6 +67,9 @@ app.use((req: Request, res: Response, next) => {
   return next();
 });
 app.use(cors(createCorsOptions()));
+
+// Compress JSON responses > 1 KB (Feed, Chat history, Discover, Sponsors) without touching WS upgrades
+app.use(compression({ threshold: 1024 }));
 
 // Dedicated 6 MB JSON parser ONLY for ID photo upload routes (3.5 MB decoded ≈ 4.7 MB base64)
 const idUploadJsonParser = express.json({ limit: ID_UPLOAD_JSON_LIMIT });

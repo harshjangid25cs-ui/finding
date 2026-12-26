@@ -8,6 +8,7 @@ import {
 } from "../middleware/auth";
 import { emitToUser, broadcastGlobal } from "../websocket/chatHub";
 import { publicAuthorSelect, userSearchSelect } from "../db/userSelects";
+import { TtlCache } from "../services/ttlCache";
 import { sendServerError, logSafeError } from "../utils/errorHandler";
 import type { AuthenticatedUser } from "../middleware/auth";
 import { parseBody, createConfessionSchema, createCommentSchema } from "../validation/schemas";
@@ -98,6 +99,33 @@ export async function canAccessConfession(
 
 const FEED_DEFAULT_LIMIT = 30;
 const FEED_MAX_LIMIT = 50;
+const PUBLIC_FEED_CACHE_TTL_MS = 15_000;
+
+interface CachedPublicFeedPage {
+  items: Array<{
+    id: string;
+    authorId: string;
+    content: string;
+    author: string;
+    createdAt: string;
+    likes: number;
+    type: string;
+    isPinned: boolean;
+    reportCount: number;
+  }>;
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+// Strictly caches ONLY pure public, approved first-page confessions (never tagged stories or per-user flags).
+const publicFeedCache = new TtlCache<CachedPublicFeedPage>({
+  defaultTtlMs: PUBLIC_FEED_CACHE_TTL_MS,
+  maxEntries: 32,
+});
+
+export function invalidatePublicFeedCache(): void {
+  publicFeedCache.clear();
+}
 
 interface FeedCursor {
   p: boolean;
@@ -154,33 +182,156 @@ const handleGetFeed = async (req: Request, res: Response) => {
     const isAdmin = userRole === "Admin" || userRole === "Super Admin";
     const isVerified = isVerifiedOrAdmin(req.user);
 
-    // Keep realName OUT of req.user; fetch only for verified non-admin tagged matching.
-    // (Will move into the planned authenticateJwt user-lookup cache later.)
-    let userRealName = "";
+    const { college, branch, year, search } = req.query;
+    const hasCollegeFilter = Boolean(college && college !== "All" && college !== "All Colleges");
+    const hasBranchFilter = Boolean(branch);
+    const hasYearFilter = Boolean(year);
+    const hasSearchFilter = Boolean(search && String(search).trim());
     const userMysteryName = (req.user?.mysteryName || "").trim();
     const userEmail = (req.user?.email || "").trim();
 
-    if (userId && !isAdmin && isVerified) {
-      const targetMatchUser = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { realName: true },
-      });
-      userRealName = (targetMatchUser?.realName || "").trim();
+    // Fast path for unverified users on first page of pure public feed (no search, no cursor):
+    // reuse shared 15s public base rows, then overlay fresh per-user likedByMe/isRequested/isMine in parallel.
+    const canUsePublicCache =
+      !isAdmin &&
+      !isVerified &&
+      !cursor &&
+      !hasSearchFilter;
+
+    if (canUsePublicCache) {
+      const cacheKey = `pub:${limit}:${hasCollegeFilter ? String(college) : ""}:${hasBranchFilter ? String(branch) : ""}:${hasYearFilter ? String(year) : ""}`;
+      let basePage = publicFeedCache.get(cacheKey);
+      if (!basePage) {
+        const publicWhere: any = {
+          status: "visible",
+          isApproved: true,
+          type: "public",
+        };
+        if (hasCollegeFilter) whereFilter(publicWhere, "collegeName", String(college));
+        if (hasBranchFilter) whereFilter(publicWhere, "branch", String(branch));
+        if (hasYearFilter) whereFilter(publicWhere, "yearSemester", String(year));
+
+        const rows = await prisma.confession.findMany({
+          where: publicWhere,
+          select: {
+            id: true,
+            authorId: true,
+            content: true,
+            createdAt: true,
+            type: true,
+            isPinned: true,
+            reportCount: true,
+            author: { select: publicAuthorSelect },
+            _count: { select: { likes: true } },
+          },
+          orderBy: [{ isPinned: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+          take: limit + 1,
+        });
+
+        const hasMore = rows.length > limit;
+        const pageRows = hasMore ? rows.slice(0, limit) : rows;
+        const nextCursor =
+          hasMore && pageRows.length > 0
+            ? encodeFeedCursor(pageRows[pageRows.length - 1])
+            : null;
+        basePage = {
+          items: pageRows.map((c) => ({
+            id: c.id,
+            authorId: c.authorId,
+            content: c.content,
+            author: c.author?.anonymousUsername || "Anonymous",
+            createdAt: c.createdAt.toISOString(),
+            likes: typeof c._count?.likes === "number" ? c._count.likes : 0,
+            type: c.type,
+            isPinned: c.isPinned,
+            reportCount: c.reportCount,
+          })),
+          hasMore,
+          nextCursor,
+        };
+        publicFeedCache.set(cacheKey, basePage);
+      }
+
+      const itemIds = basePage.items.map((item) => item.id);
+      const [userLikes, userInteractions] =
+        userId && itemIds.length > 0
+          ? await Promise.all([
+              prisma.confessionLike.findMany({
+                where: { userId, confessionId: { in: itemIds } },
+                select: { confessionId: true },
+              }),
+              prisma.interactionRequest.findMany({
+                where: {
+                  OR: [{ targetUserId: userId }, { confessorId: userId }],
+                  confessionId: { in: itemIds },
+                },
+                select: { confessionId: true, confessorAction: true },
+              }),
+            ])
+          : [[], []];
+
+      const likedSet = new Set(userLikes.map((l) => l.confessionId));
+      const inactiveActions = new Set(["Declined", "declined", "Rejected", "rejected"]);
+      const requestedSet = new Set(
+        userInteractions
+          .filter((r) => r.confessionId && !inactiveActions.has(r.confessorAction))
+          .map((r) => r.confessionId)
+      );
+
+      res.setHeader("X-Has-More", basePage.hasMore ? "true" : "false");
+      if (basePage.nextCursor) {
+        res.setHeader("X-Next-Cursor", basePage.nextCursor);
+      }
+
+      return res.json(
+        basePage.items.map((item) => ({
+          id: item.id,
+          content: item.content,
+          author: item.author,
+          createdAt: item.createdAt,
+          likes: item.likes,
+          likedByMe: userId ? likedSet.has(item.id) : false,
+          isRequested: userId ? requestedSet.has(item.id) : false,
+          isMine: userId ? item.authorId === userId : false,
+          type: item.type,
+          targetPerson: null,
+          isPinned: item.isPinned,
+          reportCount: item.reportCount,
+        }))
+      );
     }
 
-    const { college, branch, year, search } = req.query;
+    // Keep realName OUT of req.user; fetch only for verified non-admin tagged matching.
+    // Run independent reads (realName + InteractionRequests) in parallel.
+    const [targetMatchUser, allMyInteractions] = await Promise.all([
+      userId && !isAdmin && isVerified
+        ? prisma.user.findUnique({
+            where: { id: userId },
+            select: { realName: true },
+          })
+        : Promise.resolve(null),
+      userId
+        ? prisma.interactionRequest.findMany({
+            where: {
+              OR: [{ targetUserId: userId }, { confessorId: userId }],
+            },
+            select: { confessionId: true, targetUserId: true, confessorAction: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    const userRealName = (targetMatchUser?.realName || "").trim();
 
     const baseFilter: any = {
       status: "visible",
       isApproved: true,
     };
 
-    if (college && college !== "All" && college !== "All Colleges") {
+    if (hasCollegeFilter) {
       whereFilter(baseFilter, "collegeName", String(college));
     }
-    if (branch) whereFilter(baseFilter, "branch", String(branch));
-    if (year) whereFilter(baseFilter, "yearSemester", String(year));
-    if (search) {
+    if (hasBranchFilter) whereFilter(baseFilter, "branch", String(branch));
+    if (hasYearFilter) whereFilter(baseFilter, "yearSemester", String(year));
+    if (hasSearchFilter) {
       const s = String(search).trim();
       baseFilter.OR = [
         { content: { contains: s, mode: "insensitive" } },
@@ -192,22 +343,14 @@ const handleGetFeed = async (req: Request, res: Response) => {
     // Single merged InteractionRequest query covers both tagged-visibility and isRequested badges.
     const userRequestsSet = new Set<string>();
     const myTaggedConfessionIds: string[] = [];
-    if (userId) {
-      const allMyInteractions = await prisma.interactionRequest.findMany({
-        where: {
-          OR: [{ targetUserId: userId }, { confessorId: userId }],
-        },
-        select: { confessionId: true, targetUserId: true, confessorAction: true },
-      });
-      const inactiveActions = new Set(["Declined", "declined", "Rejected", "rejected"]);
-      for (const r of allMyInteractions) {
-        if (!r.confessionId) continue;
-        if (r.targetUserId === userId) {
-          myTaggedConfessionIds.push(r.confessionId);
-        }
-        if (!inactiveActions.has(r.confessorAction)) {
-          userRequestsSet.add(r.confessionId);
-        }
+    const inactiveActions = new Set(["Declined", "declined", "Rejected", "rejected"]);
+    for (const r of allMyInteractions) {
+      if (!r.confessionId) continue;
+      if (r.targetUserId === userId) {
+        myTaggedConfessionIds.push(r.confessionId);
+      }
+      if (!inactiveActions.has(r.confessorAction)) {
+        userRequestsSet.add(r.confessionId);
       }
     }
 
@@ -499,10 +642,18 @@ confessionRouter.post("/", authIpSafetyLimiter, authenticateJwt, postConfessionU
 
     const authorDisplayName = authorMysteryName || confession.author?.anonymousUsername || user.anonymousUsername || "Anonymous";
 
-    // If tagged story with a target person, find target user and create interaction request + persistent notification
+    if (confession.type === "public") {
+      invalidatePublicFeedCache();
+    }
+
+    // Fire-and-forget non-critical tagged notification & WS push after the confession is saved.
     if (isTagged && confession.targetPerson) {
-      try {
-        const cleanTarget = confession.targetPerson.trim();
+      const cleanTarget = confession.targetPerson.trim();
+      const createdConfessionId = confession.id;
+      const createdContent = confession.content;
+      const authorId = user.id;
+
+      void (async () => {
         const targetUser = await prisma.user.findFirst({
           where: {
             OR: [
@@ -512,14 +663,15 @@ confessionRouter.post("/", authIpSafetyLimiter, authenticateJwt, postConfessionU
               { email: { equals: cleanTarget, mode: "insensitive" } },
             ],
           },
+          select: { id: true },
         });
 
-        if (targetUser && targetUser.id !== user.id) {
+        if (targetUser && targetUser.id !== authorId) {
           // Create InteractionRequest with explicit semantics: User A (Author) = confessorId, User B (Tagged) = targetUserId
           const interaction = await prisma.interactionRequest.create({
             data: {
-              confessionId: confession.id,
-              confessorId: user.id,
+              confessionId: createdConfessionId,
+              confessorId: authorId,
               targetUserId: targetUser.id,
               targetResponse: "TaggedAlert",
               confessorAction: "Pending",
@@ -532,9 +684,9 @@ confessionRouter.post("/", authIpSafetyLimiter, authenticateJwt, postConfessionU
               userId: targetUser.id,
               type: "TaggedConfession",
               title: "Someone tagged you in a secret story! 💌",
-              body: `You were tagged in a campus story: "${confession.content.substring(0, 45)}..."`,
+              body: `You were tagged in a campus story: "${createdContent.substring(0, 45)}..."`,
               data: JSON.stringify({
-                confessionId: confession.id,
+                confessionId: createdConfessionId,
                 interactionRequestId: interaction.id,
                 authorName: authorDisplayName,
               }),
@@ -546,16 +698,16 @@ confessionRouter.post("/", authIpSafetyLimiter, authenticateJwt, postConfessionU
           emitToUser(targetUser.id, "InteractionRequestReceived", {
             id: interaction.id,
             fromUser: authorDisplayName,
-            requesterId: user.id,
-            confessionId: confession.id,
-            confessionContent: confession.content,
+            requesterId: authorId,
+            confessionId: createdConfessionId,
+            confessionContent: createdContent,
             status: "pending",
             createdAt: interaction.createdAt,
           });
         }
-      } catch (notifErr: any) {
+      })().catch((notifErr) => {
         logSafeError("confession_tagged_notification", req.requestId, notifErr);
-      }
+      });
     }
 
     broadcastGlobal("AdminActivity", {
@@ -588,10 +740,22 @@ confessionRouter.post("/:id/like", authIpSafetyLimiter, authenticateJwt, likeUse
     const confessionId = String(req.params.id);
     const userId = req.user!.id;
 
-    const confession = await prisma.confession.findUnique({
-      where: { id: confessionId },
-      include: { author: { select: publicAuthorSelect } },
-    });
+    // Fetch confession and existing like record in parallel to cut round-trip latency.
+    const [confession, existing] = await Promise.all([
+      prisma.confession.findUnique({
+        where: { id: confessionId },
+        include: { author: { select: publicAuthorSelect } },
+      }),
+      prisma.confessionLike.findUnique({
+        where: {
+          confessionId_userId: {
+            confessionId,
+            userId,
+          },
+        },
+        select: { id: true },
+      }),
+    ]);
 
     if (!confession) {
       return res.status(404).json({ error: "Confession not found." });
@@ -599,15 +763,6 @@ confessionRouter.post("/:id/like", authIpSafetyLimiter, authenticateJwt, likeUse
     if (confession.type !== "public" && !isVerifiedOrAdmin(req.user)) {
       return res.status(403).json(VERIFICATION_REQUIRED_PAYLOAD);
     }
-
-    const existing = await prisma.confessionLike.findUnique({
-      where: {
-        confessionId_userId: {
-          confessionId,
-          userId,
-        },
-      },
-    });
 
     let liked = false;
     if (existing) {

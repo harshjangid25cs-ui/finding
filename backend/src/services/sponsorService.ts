@@ -1,4 +1,16 @@
 import { prisma } from "../prisma";
+import { TtlCache } from "./ttlCache";
+
+const ACTIVE_SPONSORS_CACHE_KEY = "active_campaigns";
+const ACTIVE_SPONSORS_TTL_MS = 30_000;
+const activeSponsorsCache = new TtlCache<any[]>({
+  defaultTtlMs: ACTIVE_SPONSORS_TTL_MS,
+  maxEntries: 8,
+});
+
+export function invalidateActiveSponsorsCache(): void {
+  activeSponsorsCache.invalidate(ACTIVE_SPONSORS_CACHE_KEY);
+}
 
 export interface StudentSponsorDto {
   id: string;
@@ -91,14 +103,19 @@ export function toStudentSponsorDto(campaign: any, claimedByMe: boolean): Studen
 
 export async function getActiveSponsorsForStudent(userId: string) {
   const now = new Date();
-  const rows = await prisma.sponsorCampaign.findMany({
-    where: {
-      isActive: true,
-      OR: [{ startsAt: null }, { startsAt: { lte: now } }],
-      AND: [{ OR: [{ endsAt: null }, { endsAt: { gte: now } }] }],
-    },
-    orderBy: [{ priority: "desc" }, { createdAt: "desc" }],
-  });
+  // Cache ONLY the shared raw SponsorCampaign rows; never cache per-user claimedByMe or revealed couponCode.
+  let rows = activeSponsorsCache.get(ACTIVE_SPONSORS_CACHE_KEY, now.getTime());
+  if (!rows) {
+    rows = await prisma.sponsorCampaign.findMany({
+      where: {
+        isActive: true,
+        OR: [{ startsAt: null }, { startsAt: { lte: now } }],
+        AND: [{ OR: [{ endsAt: null }, { endsAt: { gte: now } }] }],
+      },
+      orderBy: [{ priority: "desc" }, { createdAt: "desc" }],
+    });
+    activeSponsorsCache.set(ACTIVE_SPONSORS_CACHE_KEY, rows, ACTIVE_SPONSORS_TTL_MS, now.getTime());
+  }
 
   const activeRows = rows.filter((r) => isCampaignWithinSchedule(r, now));
   const ids = activeRows.map((r) => r.id);
@@ -233,6 +250,9 @@ export async function claimSponsorCoupon(
         where: { id: campaignId },
         select: { claimedCount: true, maxClaims: true, couponCode: true },
       });
+
+      // Invalidate shared campaign rows so updated claimedCount reflects promptly.
+      invalidateActiveSponsorsCache();
 
       return {
         status: "ok",

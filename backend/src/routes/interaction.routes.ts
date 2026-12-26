@@ -122,10 +122,17 @@ interactionRouter.post("/respond", authenticateJwt, requireVerified, async (req:
     const { confessionId, response } = parsed;
     const userId = req.user!.id;
 
-    const confession = await prisma.confession.findUnique({
-      where: { id: confessionId },
-      include: { author: { select: publicAuthorSelect } },
-    });
+    // Independent reads in parallel to cut round-trip latency.
+    const [confession, user] = await Promise.all([
+      prisma.confession.findUnique({
+        where: { id: confessionId },
+        include: { author: { select: publicAuthorSelect } },
+      }),
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, anonymousUsername: true },
+      }),
+    ]);
     if (!confession) {
       return res.status(404).json({ error: "Confession not found." });
     }
@@ -135,10 +142,6 @@ interactionRouter.post("/respond", authenticateJwt, requireVerified, async (req:
       return res.status(access.status).json(access.payload);
     }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, anonymousUsername: true },
-    });
     if (!user) {
       return res.status(404).json({ error: "User account not found." });
     }

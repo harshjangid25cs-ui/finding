@@ -23,6 +23,7 @@ const adminTurnstileFallbackLimiters = [
 import { idPhotoStorage } from "../services/idPhotoStorage";
 import { invalidateRoom, disconnectUserSockets } from "../websocket/chatHub";
 import { invalidateAuthUser } from "../services/authUserCache";
+import { invalidatePublicFeedCache } from "./confession.routes";
 import { recordAuditLog, getRecentAuditLogs } from "../services/auditLog";
 import {
   adminChatParticipantSelect,
@@ -792,6 +793,7 @@ adminRouter.patch("/confessions/:id/moderate", async (req: Request, res: Respons
       where: { id: confId },
       data: { status },
     });
+    invalidatePublicFeedCache();
     await recordAuditLog({
       actorId: req.user!.id,
       actorRole: req.user!.role,
@@ -928,6 +930,7 @@ adminRouter.post("/confessions/admin-post", async (req: Request, res: Response) 
         status: "visible",
       },
     });
+    invalidatePublicFeedCache();
 
     return res.status(201).json({
       id: conf.id,
@@ -953,6 +956,7 @@ adminRouter.delete("/confessions/:id", async (req: Request, res: Response) => {
   try {
     const confId = String(req.params.id);
     await prisma.confession.delete({ where: { id: confId } });
+    invalidatePublicFeedCache();
     await recordAuditLog({
       actorId: req.user!.id,
       actorRole: req.user!.role,
@@ -975,6 +979,9 @@ adminRouter.post("/confessions/purge", async (req: Request, res: Response) => {
     });
     for (const c of hidden) {
       await prisma.confession.delete({ where: { id: c.id } });
+    }
+    if (hidden.length > 0) {
+      invalidatePublicFeedCache();
     }
     await recordAuditLog({
       actorId: req.user!.id,

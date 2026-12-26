@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../prisma";
 import { recordAuditLog } from "../services/auditLog";
+import { invalidateActiveSponsorsCache } from "../services/sponsorService";
 import { sendServerError } from "../utils/errorHandler";
 import {
   parseBody,
@@ -95,6 +96,7 @@ adminSponsorsRouter.post("/", async (req: Request, res: Response) => {
       include: { _count: { select: { claims: true } } },
     });
 
+    invalidateActiveSponsorsCache();
     await recordAuditLog({
       actorId: req.user!.id,
       actorRole: req.user!.role,
@@ -139,6 +141,7 @@ adminSponsorsRouter.patch("/:id", async (req: Request, res: Response) => {
       include: { _count: { select: { claims: true } } },
     });
 
+    invalidateActiveSponsorsCache();
     await recordAuditLog({
       actorId: req.user!.id,
       actorRole: req.user!.role,
@@ -167,6 +170,7 @@ adminSponsorsRouter.delete("/:id", async (req: Request, res: Response) => {
     }
 
     await prisma.sponsorCampaign.delete({ where: { id: campaignId } });
+    invalidateActiveSponsorsCache();
 
     await recordAuditLog({
       actorId: req.user!.id,
@@ -203,6 +207,7 @@ adminSponsorsRouter.post("/:id/reset-claims", async (req: Request, res: Response
         include: { _count: { select: { claims: true } } },
       });
     });
+    invalidateActiveSponsorsCache();
 
     await recordAuditLog({
       actorId: req.user!.id,

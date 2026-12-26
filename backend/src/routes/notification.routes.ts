@@ -14,6 +14,14 @@ notificationRouter.get("/", authenticateJwt, async (req: Request, res: Response)
 
     const notifications = await prisma.notification.findMany({
       where: { userId },
+      select: {
+        id: true,
+        type: true,
+        title: true,
+        body: true,
+        isRead: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: "desc" },
       take: limit,
     });

@@ -273,6 +273,15 @@ authRouter.post("/login", loginIpLimiter, loginEmailIpLimiter, loginEmailLimiter
       return res.status(403).json({ error: "Account is deactivated." });
     }
 
+    // Non-blocking activity timestamp update (never delays login response).
+    prisma.user
+      .update({
+        where: { id: user.id },
+        data: { lastActiveAt: new Date() },
+        select: { id: true },
+      })
+      .catch(() => {});
+
     const token = generateToken(user);
 
     return res.json({
@@ -351,11 +360,14 @@ authRouter.post("/google", authIpSafetyLimiter, loginIpLimiter, async (req: Requ
       if (!user.isActive) {
         return res.status(403).json({ error: "Account is deactivated." });
       }
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { lastActiveAt: new Date() },
-        select: { id: true },
-      });
+      // Non-blocking activity timestamp update (never delays Google sign-in response).
+      prisma.user
+        .update({
+          where: { id: user.id },
+          data: { lastActiveAt: new Date() },
+          select: { id: true },
+        })
+        .catch(() => {});
 
       const token = generateToken(user);
       return res.json({
